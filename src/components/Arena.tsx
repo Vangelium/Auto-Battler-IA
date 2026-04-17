@@ -3,6 +3,7 @@ import { RobotConfig, RobotState, Projectile, Obstacle, Debris, TrapZone, AICont
 import { AIBrain } from '../utils/AIBrain';
 import { ComboExecutor } from '../ai/ComboExecutor';
 import { ComboSynthesizer } from '../ai/ComboSynthesizer';
+import { AdaptiveDecider, DecisionDebugInfo } from '../ai/AdaptiveDecider';
 
 function lineIntersectsLine(
   x1: number, y1: number, x2: number, y2: number,
@@ -58,6 +59,11 @@ export default function Arena({ activeUnitsConfig, onLog, onStatsUpdate, onGameO
   // Game state refs to avoid re-renders
   const activeUnitsRef = useRef<RobotState[]>([]);
   const brainsRef = useRef<Map<string, AIBrain>>(new Map());
+  const decidersRef = useRef<Map<string, AdaptiveDecider>>(new Map());
+
+  // Debug state for diagnostic panel
+  const [debugDecision, setDebugDecision] = useState<DecisionDebugInfo | null>(null);
+  const [robotWeights, setRobotWeights] = useState<Map<string, { name: string; weight: number }[]>>(new Map());
 
   const projectilesRef = useRef<Projectile[]>([]);
   const obstaclesRef = useRef<Obstacle[]>([]);
@@ -187,6 +193,10 @@ export default function Arena({ activeUnitsConfig, onLog, onStatsUpdate, onGameO
       // Initialize brain for this class if not exists
       if (!brainsRef.current.has(config.classId)) {
         brainsRef.current.set(config.classId, new AIBrain(config.classId));
+      }
+      // Initialize AdaptiveDecider for this class if not exists
+      if (!decidersRef.current.has(config.classId)) {
+        decidersRef.current.set(config.classId, new AdaptiveDecider(config.classId));
       }
 
       // Distribute units in a circle
@@ -411,7 +421,8 @@ export default function Arena({ activeUnitsConfig, onLog, onStatsUpdate, onGameO
         }
       } else {
           const brain = brainsRef.current.get(robot.classId);
-          if (brain && shouldEvalAI) {
+          const decider = decidersRef.current.get(robot.classId);
+          if (brain && decider && shouldEvalAI) {
               const threats = brain.analyzeThreats(robot, projectilesRef.current);
               
               const abilityContext = {
@@ -429,16 +440,54 @@ export default function Arena({ activeUnitsConfig, onLog, onStatsUpdate, onGameO
                   nearestEnemyDist: threats.length > 0 ? threats[0].distance : distance,
                   overheatPercent: 0,
                   ovrPercent: (robot.overload || 0) / 100,
-                  recentDamageTaken: robot.damageFlashTimer || 0
+                  recentDamageTaken: robot.damageFlashTimer || 0,
+                  lastAbilityUsed: null,
+                  timeSinceLastAbility: 0
               };
 
-              // Re-use AdaptiveDecider instance that holds the integrated knowledge base
-              // Note: For now using decideCombo to keep it simple, but wiring adaptiveDecider later
-              // For now, let's keep the existing Combo selection, but update the evaluateAbility hook
-              if (robot.combos && robot.combos.length > 0) {
+              // Use AdaptiveDecider for ability evaluation
+              const cooldowns = robot.abilityCooldowns || {};
+              const decision = decider.evaluateAbilitiesAndChains(
+                robot.id,
+                aiContext,
+                abilityContext,
+                cooldowns,
+                hasClearLOS,
+                robot.logicChains || [],
+                isAutonomousMode
+              );
+
+              // Update debug state with latest decision (for first robot only)
+              if (robot.id === activeUnitsRef.current[0]?.id && decider.lastDecision) {
+                setDebugDecision(decider.lastDecision);
+              }
+
+              // Update robot weights for all robots
+              const topWeights = decider.getTopWeightedAbilities(3);
+              setRobotWeights(prev => {
+                const newMap = new Map(prev);
+                newMap.set(robot.id, topWeights);
+                return newMap;
+              });
+
+              // If AdaptiveDecider chose an ability, trigger floating text
+              if (decision?.ability) {
+                addFloatingText(robot.x, robot.y - 40, `USANDO: ${decision.ability.name}`, '#22d3ee');
+                onLog(`[IA] ${robot.name} usa habilidad: ${decision.ability.name}`, 'combat');
+                
+                // Deduct OVR and set cooldown
+                robot.overload = Math.max(0, (robot.overload || 0) - decision.ability.ovrCost);
+                if (!robot.abilityCooldowns) robot.abilityCooldowns = {};
+                robot.abilityCooldowns[decision.ability.id] = decision.ability.cooldown;
+                
+                logicActionTriggered = true;
+              }
+
+              // Also check combos as fallback
+              if (!logicActionTriggered && robot.combos && robot.combos.length > 0) {
                  const chosenCombo = brain.decideCombo(robot, threats, robot.combos, isAutonomousMode);
                  if (chosenCombo) {
-                   addFloatingText(robot.x, robot.y - 40, `⚡ Ejecutando: ${chosenCombo.name}`, '#c084fc');
+                   addFloatingText(robot.x, robot.y - 40, `USANDO: ${chosenCombo.name}`, '#c084fc');
                    onLog(`[IA] ${robot.name} inicia Combo: ${chosenCombo.name}`, 'combat');
                    robot.comboState = { comboId: chosenCombo.id, comboName: chosenCombo.name, currentStepIndex: 0, stepTimer: 0, isFinished: false, isFailed: false };
                    logicActionTriggered = true;
@@ -570,6 +619,15 @@ export default function Arena({ activeUnitsConfig, onLog, onStatsUpdate, onGameO
         
         if (robot.learningPenaltyTimer && robot.learningPenaltyTimer > 0) {
           robot.learningPenaltyTimer--;
+        }
+
+        // Decrement ability cooldowns
+        if (robot.abilityCooldowns) {
+          for (const abilityId of Object.keys(robot.abilityCooldowns)) {
+            if (robot.abilityCooldowns[abilityId] > 0) {
+              robot.abilityCooldowns[abilityId]--;
+            }
+          }
         }
       });
 
@@ -1150,6 +1208,23 @@ export default function Arena({ activeUnitsConfig, onLog, onStatsUpdate, onGameO
         ctx.fillRect(robot.x - 20, robot.y - robot.radius - 14, 40, 3);
         ctx.fillStyle = '#a855f7'; // Purple foreground
         ctx.fillRect(robot.x - 20, robot.y - robot.radius - 14, 40 * ovrPercent, 3);
+
+        // Draw Top Skills weights below robot
+        const weights = robotWeights.get(robot.id);
+        if (weights && weights.length > 0) {
+          ctx.save();
+          ctx.font = '9px monospace';
+          ctx.textAlign = 'center';
+          ctx.fillStyle = '#a3e635'; // Lime color
+          ctx.shadowColor = '#000';
+          ctx.shadowBlur = 2;
+          
+          const weightText = weights
+            .map(w => `${w.name.split(' ')[0]}(${w.weight.toFixed(1)})`)
+            .join(' ');
+          ctx.fillText(weightText, robot.x, robot.y + robot.radius + 18);
+          ctx.restore();
+        }
       });
 
       ctx.restore(); // Restore from screen shake
@@ -1216,12 +1291,52 @@ export default function Arena({ activeUnitsConfig, onLog, onStatsUpdate, onGameO
       <div className="absolute top-4 left-4 flex flex-col gap-2 pointer-events-none">
         <div className="bg-black/60 backdrop-blur-sm border border-purple-500/30 rounded-lg p-3 text-xs text-purple-300 font-mono shadow-[0_0_15px_rgba(168,85,247,0.2)]">
           <div className="flex items-center gap-2 mb-1">
-            <span className="animate-pulse">🧠</span>
+            <span className="animate-pulse">*</span>
             <span className="font-bold text-purple-400">IA Aprendiendo...</span>
           </div>
           <div className="text-gray-400">
             Decisor Adaptativo: {isAutonomousMode ? 'Autónomo' : 'Asistido'}
           </div>
+        </div>
+
+        {/* AI Decision Debug Panel */}
+        <div className="bg-black/80 backdrop-blur-sm border border-cyan-500/50 rounded-lg p-3 text-xs font-mono w-72 shadow-[0_0_20px_rgba(34,211,238,0.3)]">
+          <div className="font-bold text-cyan-400 mb-2 border-b border-cyan-500/30 pb-1 flex items-center gap-2">
+            <span className="text-cyan-300">[DEBUG]</span> Panel de Decisión IA
+          </div>
+          
+          {debugDecision ? (
+            <>
+              <div className="mb-2">
+                <span className="text-gray-400">Best Ability Candidate: </span>
+                <span className="text-yellow-400 font-bold">{debugDecision.bestCandidateName}</span>
+              </div>
+              <div className="mb-2">
+                <span className="text-gray-400">Score: </span>
+                <span className={`font-bold ${debugDecision.bestScore >= 0.65 ? 'text-green-400' : 'text-red-400'}`}>
+                  {debugDecision.bestScore.toFixed(3)}
+                </span>
+                <span className="text-gray-500 ml-1">(threshold: 0.65)</span>
+              </div>
+              <div className="mb-2">
+                <span className="text-gray-400">Reason: </span>
+                <span className="text-cyan-300">{debugDecision.reason}</span>
+              </div>
+              
+              {/* All candidates list */}
+              <div className="mt-2 pt-2 border-t border-cyan-500/20">
+                <div className="text-gray-500 mb-1">Top Candidates:</div>
+                {debugDecision.allCandidates.slice(0, 4).map((c, i) => (
+                  <div key={i} className="flex justify-between text-[10px] py-0.5">
+                    <span className={i === 0 ? 'text-yellow-300' : 'text-gray-400'}>{c.name}</span>
+                    <span className={c.score >= 0.65 ? 'text-green-400' : 'text-red-400'}>{c.score.toFixed(2)}</span>
+                  </div>
+                ))}
+              </div>
+            </>
+          ) : (
+            <div className="text-gray-500 italic">Esperando evaluación...</div>
+          )}
         </div>
 
         {/* Memory Panel (Shows for first active unit) */}
