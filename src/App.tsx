@@ -1,10 +1,11 @@
 import React, { useState, useCallback, useEffect } from 'react';
-import { GameState, RobotConfig, RobotState, LogMessage } from './types';
+import { GameState, RobotConfig, RobotState, LogMessage, BattleSummary } from './types';
 import SetupScreen from './components/SetupScreen';
 import Dashboard from './components/Dashboard';
 import Workshop from './components/Workshop';
 import { ROBOT_CONFIGS } from './constants';
 import { Database, Cpu } from 'lucide-react';
+import { BattleHistoryManager } from './utils/BattleHistoryManager';
 
 let nextLogId = 0;
 
@@ -31,6 +32,8 @@ export default function App() {
   });
 
   const [workshopBaseConfig, setWorkshopBaseConfig] = useState<RobotConfig | null>(null);
+  const [lastBattleSummary, setLastBattleSummary] = useState<BattleSummary | null>(null);
+  const [currentGameMode, setCurrentGameMode] = useState<string>('duel');
 
   const handleBuyItem = (itemId: string, price: number) => {
     if (dataShards >= price && !playerInventory.includes(itemId)) {
@@ -49,10 +52,12 @@ export default function App() {
     return false;
   };
 
-  const handleDeploy = (units: RobotConfig[]) => {
+  const handleDeploy = (units: RobotConfig[], gameMode: string = 'duel') => {
     setActiveUnitsConfig(units);
     setLogs([]);
     setWinner(null);
+    setLastBattleSummary(null);
+    setCurrentGameMode(gameMode);
     setGameState('playing');
   };
 
@@ -112,10 +117,19 @@ export default function App() {
     setActiveUnitsStats(units);
   }, []);
 
-  const handleGameOver = useCallback((winName: string, winningTeam: string) => {
+  const handleGameOver = useCallback((winName: string, winningTeam: string, summary?: BattleSummary) => {
     setWinner(winName);
     setGameState('gameover');
-    handleLog(`Simulación finalizada. Victoria: ${winName} (${winningTeam})`, 'info');
+    handleLog(`Simulacion finalizada. Victoria: ${winName} (${winningTeam})`, 'info');
+
+    // Save battle summary if provided
+    if (summary) {
+      setLastBattleSummary(summary);
+      
+      // Get player unit name for history
+      const playerUnit = activeUnitsConfig.find(u => u.id.startsWith('player'))?.name || 'Desconocido';
+      BattleHistoryManager.save(summary, playerUnit, currentGameMode);
+    }
 
     // Reward if a player-controlled team won
     if (winningTeam === 'team_blue' || winningTeam === 'ffa_player') {
@@ -125,7 +139,7 @@ export default function App() {
         localStorage.setItem('dataShards', next.toString());
         return next;
       });
-      handleLog(`Extracción completada: +${reward} Fragmentos de Datos`, 'info');
+      handleLog(`Extraccion completada: +${reward} Fragmentos de Datos`, 'info');
     }
 
     // Save brains to localStorage for all units
@@ -139,7 +153,7 @@ export default function App() {
       return prevStats;
     });
 
-  }, [handleLog]);
+  }, [handleLog, activeUnitsConfig, currentGameMode]);
 
   const handleRestart = () => {
     setGameState('setup');
@@ -218,6 +232,7 @@ export default function App() {
       onGameOver={handleGameOver}
       winner={winner}
       onRestart={handleRestart}
+      lastBattleSummary={lastBattleSummary}
     />
   );
 }

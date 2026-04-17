@@ -49,7 +49,7 @@ interface ArenaProps {
   activeUnitsConfig: RobotConfig[];
   onLog: (msg: string, type: 'info' | 'combat' | 'learning') => void;
   onStatsUpdate: (units: RobotState[]) => void;
-  onGameOver: (winner: string, winningTeam: string) => void;
+  onGameOver: (winner: string, winningTeam: string, summary?: BattleSummary) => void;
 }
 
 export default function Arena({ activeUnitsConfig, onLog, onStatsUpdate, onGameOver }: ArenaProps) {

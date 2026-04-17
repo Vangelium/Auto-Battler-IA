@@ -1,8 +1,9 @@
 import React, { useEffect, useRef, useState } from 'react';
 import Arena from './Arena';
-import { RobotConfig, RobotState, LogMessage } from '../types';
-import { Activity, ShieldAlert, Cpu, LineChart as LineChartIcon } from 'lucide-react';
+import { RobotConfig, RobotState, LogMessage, BattleSummary } from '../types';
+import { Activity, ShieldAlert, Cpu, LineChart as LineChartIcon, BarChart3 } from 'lucide-react';
 import AIVisualizer from './AIVisualizer';
+import { PostBattleStats } from './PostBattleStats';
 
 interface DashboardProps {
   activeUnitsConfig: RobotConfig[];
@@ -10,9 +11,10 @@ interface DashboardProps {
   activeUnitsStats: RobotState[];
   onLog: (msg: string, type: 'info' | 'combat' | 'learning') => void;
   onStatsUpdate: (units: RobotState[]) => void;
-  onGameOver: (winner: string, winningTeam: string) => void;
+  onGameOver: (winner: string, winningTeam: string, summary?: BattleSummary) => void;
   winner: string | null;
   onRestart: () => void;
+  lastBattleSummary?: BattleSummary | null;
 }
 
 export default function Dashboard({
@@ -23,10 +25,12 @@ export default function Dashboard({
   onStatsUpdate,
   onGameOver,
   winner,
-  onRestart
+  onRestart,
+  lastBattleSummary
 }: DashboardProps) {
   const logsEndRef = useRef<HTMLDivElement>(null);
   const [showVisualizer, setShowVisualizer] = useState(false);
+  const [showPostBattleStats, setShowPostBattleStats] = useState(false);
   const [aiHistory, setAiHistory] = useState<{time: number, playerAgg: number, playerEva: number, enemyAgg: number, enemyEva: number}[]>([]);
   const startTimeRef = useRef<number>(Date.now());
 
@@ -175,19 +179,38 @@ export default function Dashboard({
         )}
 
         {/* Game Over Overlay */}
-        {winner && (
+        {winner && !showPostBattleStats && (
           <div className="absolute inset-0 z-50 bg-black/80 backdrop-blur-sm flex flex-col items-center justify-center p-4 text-center">
-            <h2 className="text-3xl sm:text-5xl font-bold mb-2 sm:mb-4 text-white tracking-tight">Simulación Terminada</h2>
+            <h2 className="text-3xl sm:text-5xl font-bold mb-2 sm:mb-4 text-white tracking-tight">Simulacion Terminada</h2>
             <p className="text-lg sm:text-2xl text-gray-300 mb-8 sm:mb-10">
               Victoria para: <span className="text-blue-400">{winner}</span>
             </p>
-            <button
-              onClick={onRestart}
-              className="px-6 py-3 sm:px-8 sm:py-4 bg-blue-600 hover:bg-blue-500 text-white font-bold rounded-xl text-base sm:text-lg transition-colors shadow-[0_0_20px_rgba(37,99,235,0.4)]"
-            >
-              Volver al Ensamblaje
-            </button>
+            <div className="flex flex-col sm:flex-row gap-4">
+              {lastBattleSummary && (
+                <button
+                  onClick={() => setShowPostBattleStats(true)}
+                  className="px-6 py-3 sm:px-8 sm:py-4 bg-cyan-600 hover:bg-cyan-500 text-white font-bold rounded-xl text-base sm:text-lg transition-colors shadow-[0_0_20px_rgba(8,145,178,0.4)] flex items-center justify-center gap-2"
+                >
+                  <BarChart3 size={20} />
+                  Ver Estadisticas
+                </button>
+              )}
+              <button
+                onClick={onRestart}
+                className="px-6 py-3 sm:px-8 sm:py-4 bg-blue-600 hover:bg-blue-500 text-white font-bold rounded-xl text-base sm:text-lg transition-colors shadow-[0_0_20px_rgba(37,99,235,0.4)]"
+              >
+                Volver al Ensamblaje
+              </button>
+            </div>
           </div>
+        )}
+
+        {/* Post Battle Stats Modal */}
+        {showPostBattleStats && lastBattleSummary && (
+          <PostBattleStats
+            summary={lastBattleSummary}
+            onClose={() => setShowPostBattleStats(false)}
+          />
         )}
       </div>
 
