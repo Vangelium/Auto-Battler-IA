@@ -1,0 +1,5 @@
+{
+  "name": "Auto-Battler IA",
+  "description": "Simulación táctica de robots autónomos con aprendizaje en tiempo real.",
+  "requestFramePermissions": []
+}
