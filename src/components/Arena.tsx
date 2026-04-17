@@ -1,9 +1,11 @@
 import React, { useState, useEffect, useRef } from 'react';
-import { RobotConfig, RobotState, Projectile, Obstacle, Debris, TrapZone, AIContext, LogicChain, Particle, ComboDefinition } from '../types';
+import { RobotConfig, RobotState, Projectile, Obstacle, Debris, TrapZone, AIContext, LogicChain, Particle, ComboDefinition, BattleSummary, AbilityContextSnapshot } from '../types';
 import { AIBrain } from '../utils/AIBrain';
 import { ComboExecutor } from '../ai/ComboExecutor';
 import { ComboSynthesizer } from '../ai/ComboSynthesizer';
 import { AdaptiveDecider, DecisionDebugInfo } from '../ai/AdaptiveDecider';
+import { battleLogger } from '../utils/BattleLogger';
+import { PostBattleStats } from './PostBattleStats';
 
 function lineIntersectsLine(
   x1: number, y1: number, x2: number, y2: number,
@@ -64,6 +66,10 @@ export default function Arena({ activeUnitsConfig, onLog, onStatsUpdate, onGameO
   // Debug state for diagnostic panel
   const [debugDecision, setDebugDecision] = useState<DecisionDebugInfo | null>(null);
   const [robotWeights, setRobotWeights] = useState<Map<string, { name: string; weight: number }[]>>(new Map());
+
+  // Battle logging state
+  const [battleSummary, setBattleSummary] = useState<BattleSummary | null>(null);
+  const [showPostBattleStats, setShowPostBattleStats] = useState(false);
 
   const projectilesRef = useRef<Projectile[]>([]);
   const obstaclesRef = useRef<Obstacle[]>([]);
@@ -184,12 +190,17 @@ export default function Arena({ activeUnitsConfig, onLog, onStatsUpdate, onGameO
     window.addEventListener('resize', resizeCanvas);
     resizeCanvas();
 
-    // Reset state on mount with dynamic positions based on orientation
-    const radius = Math.min(canvas.width, canvas.height) / 2 * 0.8;
-    const cx = canvas.width / 2;
-    const cy = canvas.height / 2;
-    
-    activeUnitsRef.current = activeUnitsConfig.map((config, index) => {
+  // Reset state on mount with dynamic positions based on orientation
+  const radius = Math.min(canvas.width, canvas.height) / 2 * 0.8;
+  const cx = canvas.width / 2;
+  const cy = canvas.height / 2;
+  
+  // Iniciar el logger de batalla
+  battleLogger.start();
+  setBattleSummary(null);
+  setShowPostBattleStats(false);
+  
+  activeUnitsRef.current = activeUnitsConfig.map((config, index) => {
       // Initialize brain for this class if not exists
       if (!brainsRef.current.has(config.classId)) {
         brainsRef.current.set(config.classId, new AIBrain(config.classId));
@@ -457,31 +468,56 @@ export default function Arena({ activeUnitsConfig, onLog, onStatsUpdate, onGameO
                 isAutonomousMode
               );
 
-              // Update debug state with latest decision (for first robot only)
-              if (robot.id === activeUnitsRef.current[0]?.id && decider.lastDecision) {
-                setDebugDecision(decider.lastDecision);
-              }
-
-              // Update robot weights for all robots
-              const topWeights = decider.getTopWeightedAbilities(3);
-              setRobotWeights(prev => {
-                const newMap = new Map(prev);
-                newMap.set(robot.id, topWeights);
-                return newMap;
+  // Update debug state with latest decision (for first robot only)
+  if (robot.id === activeUnitsRef.current[0]?.id && decider.lastDecision) {
+  setDebugDecision(decider.lastDecision);
+  }
+  
+  // Registrar decisión de IA
+  if (decider.lastDecision) {
+    battleLogger.logAIDecision(
+      robot.id,
+      decider.lastDecision.bestCandidateName,
+      decider.lastDecision.bestScore,
+      decider.lastDecision.reason,
+      decider.lastDecision.bestScore >= 0.65
+    );
+  }
+  
+  // Registrar estado del robot (cada 5s por throttling)
+  battleLogger.logRobotState(robot);
+  
+  // Update robot weights for all robots
+  const topWeights = decider.getTopWeightedAbilities(3);
+  setRobotWeights(prev => {
+  const newMap = new Map(prev);
+  newMap.set(robot.id, topWeights);
+  return newMap;
               });
 
-              // If AdaptiveDecider chose an ability, trigger floating text
-              if (decision?.ability) {
-                addFloatingText(robot.x, robot.y - 40, `USANDO: ${decision.ability.name}`, '#22d3ee');
-                onLog(`[IA] ${robot.name} usa habilidad: ${decision.ability.name}`, 'combat');
-                
-                // Deduct OVR and set cooldown
-                robot.overload = Math.max(0, (robot.overload || 0) - decision.ability.ovrCost);
-                if (!robot.abilityCooldowns) robot.abilityCooldowns = {};
-                robot.abilityCooldowns[decision.ability.id] = decision.ability.cooldown;
-                
-                logicActionTriggered = true;
-              }
+  // If AdaptiveDecider chose an ability, trigger floating text
+  if (decision?.ability) {
+  addFloatingText(robot.x, robot.y - 40, `USANDO: ${decision.ability.name}`, '#22d3ee');
+  onLog(`[IA] ${robot.name} usa habilidad: ${decision.ability.name}`, 'combat');
+  
+  // Registrar uso de habilidad
+  battleLogger.logAbilityUsed(
+    robot.id,
+    decision.ability.id,
+    decision.ability.name,
+    abilityContext as AbilityContextSnapshot,
+    decider.lastDecision?.bestScore || 0,
+    true,
+    decision.ability.ovrCost
+  );
+  
+  // Deduct OVR and set cooldown
+  robot.overload = Math.max(0, (robot.overload || 0) - decision.ability.ovrCost);
+  if (!robot.abilityCooldowns) robot.abilityCooldowns = {};
+  robot.abilityCooldowns[decision.ability.id] = decision.ability.cooldown;
+  
+  logicActionTriggered = true;
+  }
 
               // Also check combos as fallback
               if (!logicActionTriggered && robot.combos && robot.combos.length > 0) {
@@ -772,16 +808,25 @@ export default function Arena({ activeUnitsConfig, onLog, onStatsUpdate, onGameO
                 break; // Stop checking other targets, but keep projectile active
               }
 
-              hitRobot = true;
-              p.active = false;
-              target.currentHealth -= p.damage;
-              target.damageFlashTimer = 20; // Flash for 20 frames
-              
-              // Notify AI Brain of hit
-              const targetBrain = brainsRef.current.get(target.classId);
-              if (targetBrain) {
-                targetBrain.evaluateHit(target.id, p.damage);
-              }
+  hitRobot = true;
+  p.active = false;
+  target.currentHealth -= p.damage;
+  target.damageFlashTimer = 20; // Flash for 20 frames
+  
+  // Registrar evento de combate
+  battleLogger.logCombatEvent('hit', p.ownerId, target.id, p.damage);
+  
+  // Verificar si es kill
+  if (target.currentHealth <= 0) {
+    battleLogger.logCombatEvent('kill', p.ownerId, target.id, 0);
+    battleLogger.logCombatEvent('death', target.id, p.ownerId, 0);
+  }
+  
+  // Notify AI Brain of hit
+  const targetBrain = brainsRef.current.get(target.classId);
+  if (targetBrain) {
+  targetBrain.evaluateHit(target.id, p.damage);
+  }
 
               const damagePercent = p.damage / target.health;
               if (damagePercent > 0.3) {
@@ -1253,13 +1298,20 @@ export default function Arena({ activeUnitsConfig, onLog, onStatsUpdate, onGameO
       const aliveUnits = activeUnits.filter(u => u.currentHealth > 0);
       const aliveTeams = new Set(aliveUnits.map(u => u.team));
 
-      if (aliveTeams.size <= 1) {
-        isGameOverRef.current = true;
-        const winningTeam = aliveTeams.size === 1 ? Array.from(aliveTeams)[0] : 'None';
-        const winnerName = aliveUnits.length > 0 ? aliveUnits[0].name : 'Empate';
-        onGameOver(winnerName, (winningTeam as string) || 'None');
-        return;
-      }
+  if (aliveTeams.size <= 1) {
+  isGameOverRef.current = true;
+  const winningTeam = aliveTeams.size === 1 ? Array.from(aliveTeams)[0] : 'None';
+  const winnerName = aliveUnits.length > 0 ? aliveUnits[0].name : 'Empate';
+  
+  // Generar resumen de batalla
+  battleLogger.stop();
+  const summary = battleLogger.generateSummary(activeUnits, winnerName);
+  setBattleSummary(summary);
+  setShowPostBattleStats(true);
+  
+  onGameOver(winnerName, (winningTeam as string) || 'None');
+  return;
+  }
 
       // Throttle React state updates
       const currentNow = Date.now();
@@ -1376,7 +1428,7 @@ export default function Arena({ activeUnitsConfig, onLog, onStatsUpdate, onGameO
       </div>
 
       {/* Autonomous Toggle (Interactive) */}
-      <div className="absolute top-4 right-4">
+      <div className="absolute top-4 right-4 flex gap-2">
         <button
           onClick={() => setIsAutonomousMode(!isAutonomousMode)}
           className={`px-4 py-2 rounded-lg font-mono text-xs font-bold transition-all ${
@@ -1385,9 +1437,27 @@ export default function Arena({ activeUnitsConfig, onLog, onStatsUpdate, onGameO
               : 'bg-gray-800 text-gray-400 border border-gray-600 hover:bg-gray-700'
           }`}
         >
-          {isAutonomousMode ? 'MODO AUTÓNOMO: ON' : 'MODO AUTÓNOMO: OFF'}
+          {isAutonomousMode ? 'MODO AUTONOMO: ON' : 'MODO AUTONOMO: OFF'}
         </button>
+        
+        {/* Botón para ver estadísticas (si hay resumen disponible) */}
+        {battleSummary && (
+          <button
+            onClick={() => setShowPostBattleStats(true)}
+            className="px-4 py-2 rounded-lg font-mono text-xs font-bold bg-cyan-600 text-white border border-cyan-400 hover:bg-cyan-500 transition-all shadow-[0_0_10px_rgba(34,211,238,0.3)]"
+          >
+            VER ESTADISTICAS
+          </button>
+        )}
       </div>
+
+      {/* Panel de estadísticas post-batalla */}
+      {showPostBattleStats && battleSummary && (
+        <PostBattleStats
+          summary={battleSummary}
+          onClose={() => setShowPostBattleStats(false)}
+        />
+      )}
     </div>
   );
 }

@@ -221,3 +221,141 @@ export interface ActionMemory {
   threatId: string;
   initialHp: number;
 }
+
+// ==================== Battle Logger Types ====================
+
+export type BattleEventType = 
+  | 'ability_used'
+  | 'ai_decision'
+  | 'action_result'
+  | 'robot_state'
+  | 'combat_event';
+
+export interface AbilityUsedEvent {
+  type: 'ability_used';
+  timestamp: number;
+  robotId: string;
+  abilityId: string;
+  abilityName: string;
+  contextSnapshot: AbilityContextSnapshot;
+  score: number;
+  executed: boolean;
+}
+
+export interface AIDecisionEvent {
+  type: 'ai_decision';
+  timestamp: number;
+  robotId: string;
+  bestCandidate: string;
+  score: number;
+  reason: string;
+  thresholdMet: boolean;
+}
+
+export interface ActionResultEvent {
+  type: 'action_result';
+  timestamp: number;
+  robotId: string;
+  abilityId: string;
+  outcome: 'success' | 'failed' | 'interrupted';
+  reward: number;
+}
+
+export interface RobotStateEvent {
+  type: 'robot_state';
+  timestamp: number;
+  robotId: string;
+  hpPercent: number;
+  ovrPercent: number;
+  x: number;
+  y: number;
+  targetId: string | null;
+}
+
+export interface CombatEventData {
+  type: 'combat_event';
+  timestamp: number;
+  combatType: 'hit' | 'evade' | 'kill' | 'death';
+  sourceId: string;
+  targetId: string;
+  damage: number;
+}
+
+export type BattleEvent = 
+  | AbilityUsedEvent 
+  | AIDecisionEvent 
+  | ActionResultEvent 
+  | RobotStateEvent 
+  | CombatEventData;
+
+export interface AbilityMetrics {
+  abilityId: string;
+  abilityName: string;
+  usageCount: number;
+  successCount: number;
+  totalReward: number;
+  ovrSpent: number;
+}
+
+export interface DecisionDistribution {
+  autoAttack: number;
+  abilities: number;
+  combos: number;
+}
+
+export interface ConfidenceDistribution {
+  high: number;   // score >= 0.85
+  medium: number; // score >= 0.65 && < 0.85
+  low: number;    // score < 0.65
+}
+
+export interface WallInteractionStats {
+  destructibleBreached: number;
+  indestructibleAvoided: number;
+  stuckCount: number;
+}
+
+export interface BattleSummary {
+  // Metadatos
+  battleId: string;
+  startTime: number;
+  endTime: number;
+  durationMs: number;
+  winner: string | null;
+  
+  // Estadísticas por robot
+  robotStats: {
+    [robotId: string]: {
+      name: string;
+      team: string;
+      damageDealt: number;
+      damageReceived: number;
+      killCount: number;
+      finalHp: number;
+      ovrSpent: number;
+    };
+  };
+  
+  // Métricas de habilidades
+  abilityMetrics: AbilityMetrics[];
+  abilitySuccessRate: { [abilityId: string]: number };
+  
+  // Métricas de decisión
+  decisionDistribution: DecisionDistribution;
+  confidenceDistribution: ConfidenceDistribution;
+  
+  // Eficiencia
+  ovrEfficiency: number; // daño_total / ovr_gastado
+  
+  // Interacción con paredes
+  wallInteraction: WallInteractionStats;
+  
+  // Muestras de estado para gráficos (cada 5s)
+  stateTimeline: {
+    timestamp: number;
+    robots: { [robotId: string]: { hp: number; ovr: number } };
+  }[];
+  
+  // Log completo para exportar
+  rawEvents: BattleEvent[];
+}
