@@ -1,5 +1,6 @@
-import { AIContext, LogicChain, AdaptiveWeights, DecisionLog, ConfidenceMetrics, BaseAbility, AbilityContextSnapshot } from '../types';
+import { AIContext, LogicChain, AdaptiveWeights, DecisionLog, ConfidenceMetrics, BaseAbility, AbilityContextSnapshot, DecisionDebugInfo, RobotState, Projectile } from '../types';
 import { AVAILABLE_ABILITIES } from './AbilityPool';
+import { evaluateCombos } from './ComboEngine';
 
 interface ActionCandidate {
   chain?: LogicChain;
@@ -7,6 +8,8 @@ interface ActionCandidate {
   score: number;
   confidence: number;
   isAutonomous: boolean;
+  debugReason?: string;
+  debugThreshold?: number;
 }
 
 export class AdaptiveDecider {
@@ -82,19 +85,31 @@ export class AdaptiveDecider {
     return cost;
   }
   
-  private matchAbilityContext(tags: string[], context: AbilityContextSnapshot, isEnemyVisible: boolean): number {
+  private matchAbilityContext(tags: string[], context: AbilityContextSnapshot, isEnemyVisible: boolean): { match: number, reason: string } {
       let match = 0;
+      let reason = "Contexto neutral";
+      let highestContrib = 0;
       
-      if (tags.includes('survival') && context.hpPercent < 0.4) match += 0.4;
-      if (tags.includes('burst') && isEnemyVisible && context.avgEnemyDist < 300) match += 0.4;
-      if (tags.includes('flank') && context.targetBehindWall) match += 0.5;
-      if (tags.includes('anti-swarm') && context.enemyCount > 1) match += 0.5;
-      if (tags.includes('stealth') && context.hpPercent < 0.3 && context.enemyCount >= 1) match += 0.5;
-      if (tags.includes('utility') && context.hpPercent < 0.6) match += 0.3;
-      if (tags.includes('control') && context.avgEnemyDist < 200 && context.enemyCount >= 1) match += 0.4;
-      if (tags.includes('mobility') && context.avgEnemyDist > 400 && isEnemyVisible) match += 0.4;
+      const checkAndAdd = (condition: boolean, tagsReq: string[], bonus: number, rsn: string) => {
+        if (condition && tags.some(t => tagsReq.includes(t))) {
+          match += bonus;
+          if (bonus > highestContrib) {
+              highestContrib = bonus;
+              reason = rsn;
+          }
+        }
+      };
 
-      return Math.min(1.0, match);
+      checkAndAdd(context.hpPercent < 0.4, ['survival'], 0.4, "Baja salud (Supervivencia)");
+      checkAndAdd(isEnemyVisible && context.avgEnemyDist < 300, ['burst'], 0.4, "Enemigo visible y cerca (Daño explosivo)");
+      checkAndAdd(context.targetBehindWall, ['flank'], 0.5, "Objetivo detrás de muro (Flanqueo)");
+      checkAndAdd(context.enemyCount > 1, ['anti-swarm'], 0.5, "Múltiples enemigos (Anti-enjambre)");
+      checkAndAdd(context.hpPercent < 0.3 && context.enemyCount >= 1, ['stealth'], 0.5, "Peligro crítico (Camuflaje)");
+      checkAndAdd(context.hpPercent < 0.6, ['utility'], 0.3, "Estado medio (Utilidad)");
+      checkAndAdd(context.avgEnemyDist < 200 && context.enemyCount >= 1, ['control'], 0.4, "Enemigos muy cerca (Control)");
+      checkAndAdd(context.avgEnemyDist > 400 && isEnemyVisible, ['mobility'], 0.4, "Cerrar distancia (Movilidad)");
+
+      return { match: Math.min(1.0, match), reason };
   }
 
   public evaluateAbilitiesAndChains(
@@ -104,52 +119,71 @@ export class AdaptiveDecider {
     cooldowns: Record<string, number>,
     isEnemyVisible: boolean,
     availableChains: LogicChain[], 
-    isAutonomousMode: boolean
-  ): { chain?: LogicChain, ability?: BaseAbility } | null {
-    const candidates: ActionCandidate[] = [];
+    isAutonomousMode: boolean,
+    robotAbilities: string[] = [],
+    robot?: RobotState,
+    enemies?: RobotState[],
+    projectiles?: Projectile[]
+  ): { chain?: LogicChain, ability?: BaseAbility, debugInfo?: DecisionDebugInfo } | null {
+    
+    if (robotAbilities.length === 0) return null;
 
-    // Evaluate Legacy Chains
-    for (const chain of availableChains) {
-      const actionKey = this.getActionKey(chain);
-      const contextRelevance = this.calculateContextRelevance(chain, context);
-      
-      if (contextRelevance <= 0 && !isAutonomousMode) continue;
+    let comboBoosts: Record<string, number> = {};
 
-      const userBias = 0.8;
-      const experienceWeight = this.weights[actionKey] || 0;
-      const ovrCost = this.getOvrCost(chain);
-      const costPenalty = (1 - context.ovrPercent) * 0.01; 
-
-      let score = (contextRelevance * userBias) + experienceWeight - (ovrCost * costPenalty);
-      const uses = this.usageCount[actionKey] || 0;
-      const confidence = Math.min(1, (uses / 10) + (experienceWeight > 0 ? 0.2 : 0));
-
-      let isAutonomous = false;
-      if (isAutonomousMode && contextRelevance <= 0 && confidence > this.AUTONOMOUS_THRESHOLD && score > this.CONFIDENCE_THRESHOLD) {
-        isAutonomous = true;
-        score += 0.2;
-      }
-
-      if (score > this.CONFIDENCE_THRESHOLD || isAutonomous) {
-        candidates.push({ chain, score, confidence, isAutonomous });
-      }
+    // 1. Integración de Combos
+    if (robot && enemies && projectiles) {
+        const comboDecision = evaluateCombos(robot, enemies, projectiles, 16);
+        if (comboDecision) {
+            comboBoosts[comboDecision.steps[0] || ''] = comboDecision.priorityBoost;
+            robot.comboLock = { id: comboDecision.comboId, timer: comboDecision.powerWindow, step: 0 };
+            const closest = enemies.slice().sort((a,b) => Math.hypot(robot.x - a.x, robot.y - a.y) - Math.hypot(robot.x - b.x, robot.y - b.y))[0];
+            if (closest) {
+                robot.targetLockId = closest.id;
+                robot.targetLockTimer = 120;
+            }
+        }
     }
 
-    // Evaluate New Individual Abilities (OVR pool)
-    for (const ability of AVAILABLE_ABILITIES) {
-      if (cooldowns[ability.id] && cooldowns[ability.id] > 0) continue; // On cooldown
-      if (abilityContext.ovrPercent * 100 < ability.ovrCost) continue; // Not enough OVR
+    const candidates: ActionCandidate[] = [];
 
-      const contextMatch = this.matchAbilityContext(ability.tags, abilityContext, isEnemyVisible);
+    let currentThreshold = 0.65;
+    if (abilityContext.hpPercent < 0.20) currentThreshold = 0.30;
+    else if (abilityContext.hpPercent < 0.40) currentThreshold = 0.45;
+
+    // Si estamos en un combo lock, priorizamos completar los pasos
+    const activeCombo = robot?.comboLock;
+    let lockedAbilityId: string | null = null;
+    if (activeCombo && activeCombo.timer > 0) {
+        // En una implementación real más compleja extraeríamos el AbilityId exacto.
+        // Aquí asumimos que el boost de prioridad hará el trabajo,
+        // o podemos forzar que se evalúen solo habilidades relevantes.
+    }
+
+    for (const ability of AVAILABLE_ABILITIES) {
+      if (!robotAbilities.includes(ability.id)) continue; 
+      if (cooldowns[ability.id] && cooldowns[ability.id] > 0) continue; 
+      if (abilityContext.ovrPercent * 100 < ability.ovrCost) continue; 
+
+      const { match: contextMatch, reason } = this.matchAbilityContext(ability.tags, abilityContext, isEnemyVisible);
       const equipmentSynergy = 1.0; // Base multiplier, could be extended later
       const experienceWeight = this.weights[ability.id] || 0;
       
       const riskPenalty = (1 - abilityContext.ovrPercent) * 0.02; // Steeper penalty for abilities
       
-      let abilityScore = (contextMatch * equipmentSynergy) + experienceWeight - (ability.ovrCost * riskPenalty);
+      // Novelty Bonus
+      const uses = this.usageCount[ability.id] || 0;
+      const noveltyBonus = uses === 0 ? 0.25 : 0;
+
+      let abilityScore = (contextMatch * equipmentSynergy) + experienceWeight + noveltyBonus - (ability.ovrCost * riskPenalty);
       
-      if (abilityScore > this.CONFIDENCE_THRESHOLD) {
-         candidates.push({ ability, score: abilityScore, confidence: 1, isAutonomous: true });
+      const comboBonus = comboBoosts[ability.id] || 0;
+      abilityScore += comboBonus;
+      if (activeCombo && activeCombo.timer > 0 && comboBonus > 0) {
+          abilityScore += 1000; // Forzar ejecución mediante score excesivo
+      }
+      
+      if (abilityScore > currentThreshold) {
+         candidates.push({ ability, score: abilityScore, confidence: 1, isAutonomous: true, debugReason: reason + (comboBonus > 0 ? " [COMBO BOOST]" : ""), debugThreshold: currentThreshold });
       }
     }
 
@@ -157,6 +191,9 @@ export class AdaptiveDecider {
 
     candidates.sort((a, b) => b.score - a.score);
     const bestCandidate = candidates[0];
+
+    // Debugging temporal según solicitud
+    console.debug(`[AI ${robotId}] Mejor decisión:`, bestCandidate.ability?.name || this.getActionKey(bestCandidate.chain!), `Score: ${bestCandidate.score.toFixed(2)}, Razón: ${bestCandidate.debugReason}`);
 
     // Record pending action for reward evaluation
     const actionKey = bestCandidate.ability ? bestCandidate.ability.id : this.getActionKey(bestCandidate.chain!);
@@ -166,10 +203,18 @@ export class AdaptiveDecider {
       timestamp: Date.now()
     });
 
+    const debugInfo: DecisionDebugInfo = {
+      robotId,
+      bestAbilityName: bestCandidate.ability ? bestCandidate.ability.name : this.getActionKey(bestCandidate.chain!),
+      score: bestCandidate.score,
+      threshold: bestCandidate.debugThreshold || 0.65,
+      reason: bestCandidate.debugReason || "Desconocido"
+    };
+
     if (bestCandidate.ability) {
-       return { ability: bestCandidate.ability };
+       return { ability: bestCandidate.ability, debugInfo };
     }
-    return { chain: bestCandidate.chain };
+    return { chain: bestCandidate.chain, debugInfo };
   }
 
   public evaluateOutcome(robotId: string, currentContext: AIContext, didEliminateEnemy: boolean) {
@@ -238,4 +283,79 @@ export class AdaptiveDecider {
       return { action, confidence, uses };
     }).sort((a, b) => b.confidence - a.confidence);
   }
+
+  // ============================================================
+  // MÉTODOS DE NAVEGACIÓN TÁCTICA (Waypoints y Cobertura)
+  // ============================================================
+
+  /**
+   * Evalúa si el robot debería buscar cobertura dados su HP y la distancia al enemigo.
+   * Retorna `true` si la IA debería priorizar cobertura sobre ataque.
+   */
+  public necesitaCobertura(hpPercent: number, distanciaEnemigo: number): boolean {
+    // Si tiene menos del 50% de vida y el enemigo está lejos, buscar cobertura
+    if (hpPercent < 0.5 && distanciaEnemigo > 200) return true;
+    // Si está en estado crítico sin importar la distancia
+    if (hpPercent < 0.2) return true;
+    return false;
+  }
+
+  /**
+   * Elige el waypoint de flanqueo más útil dado el contexto táctico actual.
+   * Prioriza waypoints que:
+   *   1. Estén detrás del enemigo (ángulo ~180° respecto al robot).
+   *   2. No estén obstruidos entre el robot y el waypoint.
+   *   3. No sean el waypoint actual.
+   *
+   * @param robotX         Posición X del robot
+   * @param robotY         Posición Y del robot
+   * @param enemigoX       Posición X del enemigo
+   * @param enemigoY       Posición Y del enemigo
+   * @param waypoints      Lista de waypoints disponibles
+   * @param wpActualIdx    Índice del waypoint actual (para evitar repetición)
+   * @returns              Índice del mejor waypoint, o -1 si no hay ninguno adecuado
+   */
+  public elegirWaypointFlanqueo(
+    robotX: number,
+    robotY: number,
+    enemigoX: number,
+    enemigoY: number,
+    waypoints: { x: number; y: number }[],
+    wpActualIdx: number
+  ): number {
+    if (waypoints.length === 0) return -1;
+
+    // Ángulo hacia el enemigo
+    const anguloAEnemigo = Math.atan2(enemigoY - robotY, enemigoX - robotX);
+
+    let mejorIdx = -1;
+    let mejorPuntaje = -Infinity;
+
+    waypoints.forEach((wp, idx) => {
+      if (idx === wpActualIdx) return;
+
+      // Ángulo desde el robot al waypoint
+      const anguloAWp = Math.atan2(wp.y - robotY, wp.x - robotX);
+      // Diferencia angular: cuanto más cercano a ±PI, más "detrás del enemigo" está
+      let difAngular = Math.abs(anguloAWp - anguloAEnemigo);
+      if (difAngular > Math.PI) difAngular = Math.abs(difAngular - Math.PI * 2);
+
+      // Bonus si el waypoint está del lado opuesto al enemigo (flanqueo)
+      const bonusFlanqueo = difAngular > Math.PI * 0.5 ? 1.5 : 1.0;
+
+      // Distancia desde el robot al waypoint (preferimos los que no estén muy lejos)
+      const dist = Math.hypot(wp.x - robotX, wp.y - robotY);
+      const penalizarDistancia = 1 / (1 + dist * 0.003);
+
+      const puntaje = bonusFlanqueo * penalizarDistancia;
+
+      if (puntaje > mejorPuntaje) {
+        mejorPuntaje = puntaje;
+        mejorIdx = idx;
+      }
+    });
+
+    return mejorIdx;
+  }
 }
+

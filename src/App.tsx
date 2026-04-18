@@ -5,6 +5,10 @@ import Dashboard from './components/Dashboard';
 import Workshop from './components/Workshop';
 import { ROBOT_CONFIGS } from './constants';
 import { Database, Cpu } from 'lucide-react';
+import { BattleHistoryManager } from './utils/BattleHistoryManager';
+import BattleHistoryPanel from './components/BattleHistoryPanel';
+import { generateAdvice, AdviceTip } from './utils/AdviceEngine';
+import PostBattleAdviceModal from './components/PostBattleAdviceModal';
 
 let nextLogId = 0;
 
@@ -15,6 +19,16 @@ export default function App() {
   const [logs, setLogs] = useState<LogMessage[]>([]);
   const [activeUnitsStats, setActiveUnitsStats] = useState<RobotState[]>([]);
   const [winner, setWinner] = useState<string | null>(null);
+  const [lastSummary, setLastSummary] = useState<import('./types').BattleSummary | null>(null);
+  const [battleKey, setBattleKey] = useState<number>(0);
+
+  const [sessionConfig, setSessionConfig] = useState<{ robotId: string | null; gameMode: string }>({
+    robotId: null,
+    gameMode: 'duel'
+  });
+  const [showAdviceModal, setShowAdviceModal] = useState<boolean>(false);
+  const [lastIsWin, setLastIsWin] = useState<boolean>(false);
+  
   const [dataShards, setDataShards] = useState<number>(() => {
     const saved = localStorage.getItem('dataShards');
     return saved ? parseInt(saved, 10) : 500;
@@ -53,6 +67,7 @@ export default function App() {
     setActiveUnitsConfig(units);
     setLogs([]);
     setWinner(null);
+    setBattleKey(prev => prev + 1);
     setGameState('playing');
   };
 
@@ -89,6 +104,14 @@ export default function App() {
     });
   };
 
+  const handleUpdateCustomConfig = (updatedConfig: RobotConfig) => {
+    setCustomConfigs(prev => {
+      const next = prev.map(c => c.id === updatedConfig.id ? updatedConfig : c);
+      localStorage.setItem('customBlueprints', JSON.stringify(next));
+      return next;
+    });
+  };
+
   const handleSaveBlueprint = (newConfig: RobotConfig, cost: number) => {
     handleSaveCustomConfig(newConfig, cost);
     setGameState('setup');
@@ -112,13 +135,18 @@ export default function App() {
     setActiveUnitsStats(units);
   }, []);
 
-  const handleGameOver = useCallback((winName: string, winningTeam: string) => {
-    setWinner(winName);
+  const handleGameOver = useCallback((summary: import('./types').BattleSummary) => {
+    setWinner(summary.winner);
+    setLastSummary(summary);
     setGameState('gameover');
-    handleLog(`Simulación finalizada. Victoria: ${winName} (${winningTeam})`, 'info');
+    BattleHistoryManager.saveBattle(summary);
+    handleLog(`Simulación finalizada. Victoria: ${summary.winner} (${summary.winningTeam})`, 'info');
+
+    const isWin = summary.winningTeam === 'team_blue' || summary.winningTeam === 'ffa_player';
+    setLastIsWin(isWin);
 
     // Reward if a player-controlled team won
-    if (winningTeam === 'team_blue' || winningTeam === 'ffa_player') {
+    if (isWin) {
       const reward = Math.floor(Math.random() * 50) + 50; // 50-100 shards
       setDataShards(prev => {
         const next = prev + reward;
@@ -126,6 +154,8 @@ export default function App() {
         return next;
       });
       handleLog(`Extracción completada: +${reward} Fragmentos de Datos`, 'info');
+    } else {
+      setShowAdviceModal(true);
     }
 
     // Save brains to localStorage for all units
@@ -147,6 +177,23 @@ export default function App() {
     setActiveUnitsStats([]);
     setLogs([]);
     setWinner(null);
+    setShowAdviceModal(false);
+  };
+
+  const handleRetryFromAdvice = () => {
+    setShowAdviceModal(false);
+    // Restart logic, but triggers deploy immediately?
+    // Actually, handling retry cleanly means going back and deploying again with current session config.
+    // It's tricky to trigger handleDeploy automatically before active units configs are empty. Wait, if sessionConfig is retained, we can just jump to SetupScreen which is armed and ready, but user clicks deploy. Or we can deploy immediately? For now let's just go back to SetupScreen because the user said "Cierra modal, lanza Arena directamente con la misma sessionConfig".
+    // I will go to SetupScreen and let a flag trigger it, or simpler: SetupScreen is ready anyway. Let's pass a `autoDeploy` flag or just go back to SetupScreen for parity without complicating the code flow initially. Let's actually simulate the "launch" if we could...
+    // To do it correctly we would generate active units again. SetupScreen does it.
+    // We will just do a standard restart, user will click deploy. The requirements said: "[⚔️ Reintentar] → Cierra modal, lanza Arena directamente con la misma sessionConfig"
+    // Since App has activeUnitsConfig, we can just reuse the SAME activeUnitsConfig! That's exactly "same session"!
+    setActiveUnitsStats([]);
+    setLogs([]);
+    setWinner(null);
+    setBattleKey(prev => prev + 1);
+    setGameState('playing');
   };
 
   const renderHeader = () => (
@@ -179,12 +226,27 @@ export default function App() {
             onDeploy={handleDeploy} 
             dataShards={dataShards} 
             customConfigs={customConfigs}
+            sessionConfig={sessionConfig}
+            onChangeSessionConfig={setSessionConfig}
             playerInventory={playerInventory}
             onBuyItem={handleBuyItem}
             onOpenWorkshop={handleOpenWorkshop}
             onSaveCustomConfig={handleSaveCustomConfig}
             onDeleteCustomConfig={handleDeleteCustomConfig}
+            onUpdateCustomConfig={handleUpdateCustomConfig}
+            onViewHistory={() => setGameState('history')}
           />
+        </main>
+      </div>
+    );
+  }
+
+  if (gameState === 'history') {
+    return (
+      <div className="min-h-screen bg-gray-950 text-gray-100 font-sans flex flex-col h-screen overflow-hidden">
+        {renderHeader()}
+        <main className="flex-1 overflow-y-auto custom-scrollbar">
+          <BattleHistoryPanel onBack={() => setGameState('setup')} />
         </main>
       </div>
     );
@@ -209,15 +271,27 @@ export default function App() {
   if (activeUnitsConfig.length === 0) return null;
 
   return (
-    <Dashboard
-      activeUnitsConfig={activeUnitsConfig}
-      logs={logs}
-      activeUnitsStats={activeUnitsStats}
-      onLog={handleLog}
-      onStatsUpdate={handleStatsUpdate}
-      onGameOver={handleGameOver}
-      winner={winner}
-      onRestart={handleRestart}
-    />
+    <>
+      <Dashboard
+        key={battleKey}
+        activeUnitsConfig={activeUnitsConfig}
+        logs={logs}
+        activeUnitsStats={activeUnitsStats}
+        onLog={handleLog}
+        onStatsUpdate={handleStatsUpdate}
+        onGameOver={handleGameOver}
+        winner={winner}
+        summary={lastSummary}
+        onRestart={handleRestart}
+      />
+      {showAdviceModal && lastSummary && (
+        <PostBattleAdviceModal 
+          summary={lastSummary}
+          isWin={lastIsWin}
+          onGoToGarage={handleRestart} 
+          onRetry={handleRetryFromAdvice} 
+        />
+      )}
+    </>
   );
 }
