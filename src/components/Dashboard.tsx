@@ -3,7 +3,6 @@ import Arena from './Arena';
 import { RobotConfig, RobotState, LogMessage } from '../types';
 import { Activity, ShieldAlert, Cpu, LineChart as LineChartIcon } from 'lucide-react';
 import AIVisualizer from './AIVisualizer';
-import PostBattleStats from './PostBattleStats';
 
 interface DashboardProps {
   activeUnitsConfig: RobotConfig[];
@@ -11,11 +10,9 @@ interface DashboardProps {
   activeUnitsStats: RobotState[];
   onLog: (msg: string, type: 'info' | 'combat' | 'learning') => void;
   onStatsUpdate: (units: RobotState[]) => void;
-  onGameOver: (summary: import('../types').BattleSummary) => void;
+  onGameOver: (winner: string, winningTeam: string) => void;
   winner: string | null;
-  summary: import('../types').BattleSummary | null;
   onRestart: () => void;
-  key?: number;
 }
 
 export default function Dashboard({
@@ -26,7 +23,6 @@ export default function Dashboard({
   onStatsUpdate,
   onGameOver,
   winner,
-  summary,
   onRestart
 }: DashboardProps) {
   const logsEndRef = useRef<HTMLDivElement>(null);
@@ -180,19 +176,14 @@ export default function Dashboard({
 
         {/* Game Over Overlay */}
         {winner && (
-          <div className="absolute inset-0 z-50 bg-black/90 backdrop-blur-md flex flex-col items-center justify-center p-4 text-center overflow-y-auto">
-            {summary && <div className="mb-8 w-full max-w-4xl"><PostBattleStats summary={summary} /></div>}
-            {!summary && (
-              <>
-                <h2 className="text-3xl sm:text-5xl font-bold mb-2 sm:mb-4 text-white tracking-tight">Simulación Terminada</h2>
-                <p className="text-lg sm:text-2xl text-gray-300 mb-8 sm:mb-10">
-                  Victoria para: <span className="text-blue-400">{winner}</span>
-                </p>
-              </>
-            )}
+          <div className="absolute inset-0 z-50 bg-black/80 backdrop-blur-sm flex flex-col items-center justify-center p-4 text-center">
+            <h2 className="text-3xl sm:text-5xl font-bold mb-2 sm:mb-4 text-white tracking-tight">Simulación Terminada</h2>
+            <p className="text-lg sm:text-2xl text-gray-300 mb-8 sm:mb-10">
+              Victoria para: <span className="text-blue-400">{winner}</span>
+            </p>
             <button
               onClick={onRestart}
-              className="px-6 py-3 sm:px-8 sm:py-4 bg-blue-600 hover:bg-blue-500 text-white font-bold rounded-xl text-base sm:text-lg transition-transform hover:scale-105 shadow-[0_0_20px_rgba(37,99,235,0.4)]"
+              className="px-6 py-3 sm:px-8 sm:py-4 bg-blue-600 hover:bg-blue-500 text-white font-bold rounded-xl text-base sm:text-lg transition-colors shadow-[0_0_20px_rgba(37,99,235,0.4)]"
             >
               Volver al Ensamblaje
             </button>
