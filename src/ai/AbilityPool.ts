@@ -120,5 +120,41 @@ export const AVAILABLE_ABILITIES: BaseAbility[] = [
     effectParams: { attackSpeedMult: 1.8, hpThreshold: 0.3 },
     isChannelled: false,
     breaksOnHit: false
+  },
+  {
+    id: 'spawn_progeny',
+    name: 'Parto de Drones',
+    type: 'Action',
+    ovrCost: 50,
+    cooldown: 1800,
+    duration: 60,
+    tags: ['utility', 'control'],
+    effectParams: { droneCount: 3, droneLifespan: 600 },
+    isChannelled: true,
+    breaksOnHit: true
+  },
+  {
+    id: 'bio_resonance',
+    name: 'Resonancia Colmena',
+    type: 'Modifier',
+    ovrCost: 20,
+    cooldown: 600,
+    duration: 300,
+    tags: ['utility', 'survival'],
+    effectParams: { resistancePerAlly: 0.1, maxNearby: 5 },
+    isChannelled: false,
+    breaksOnHit: false
+  },
+  {
+    id: 'collapse_fusion',
+    name: 'Colapso de Fusión',
+    type: 'Action',
+    ovrCost: 0, // Costs energy/trauma instead
+    cooldown: 3600,
+    duration: 120,
+    tags: ['utility', 'burst'],
+    effectParams: { fusionRadius: 100, minResonance: 0.7 },
+    isChannelled: true,
+    breaksOnHit: true
   }
 ];

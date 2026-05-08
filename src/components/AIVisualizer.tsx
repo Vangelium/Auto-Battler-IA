@@ -13,24 +13,27 @@ interface AIVisualizerProps {
   onClose: () => void;
   playerName: string;
   enemyName: string;
+  embedded?: boolean;
 }
 
-export default function AIVisualizer({ data, onClose, playerName, enemyName }: AIVisualizerProps) {
+export default function AIVisualizer({ data, onClose, playerName, enemyName, embedded = false }: AIVisualizerProps) {
   return (
-    <div className="absolute inset-0 z-50 bg-gray-950/90 backdrop-blur-md flex flex-col p-4 sm:p-8">
-      <div className="flex justify-between items-center mb-6">
-        <h2 className="text-xl sm:text-2xl font-bold text-transparent bg-clip-text bg-gradient-to-r from-purple-400 to-pink-400">
-          Evolución de Parámetros IA
-        </h2>
-        <button 
-          onClick={onClose}
-          className="p-2 bg-gray-800 hover:bg-gray-700 rounded-full text-gray-300 transition-colors"
-        >
-          <X size={24} />
-        </button>
-      </div>
+    <div className={embedded ? "w-full h-full flex flex-col" : "absolute inset-0 z-50 bg-gray-950/90 backdrop-blur-md flex flex-col p-4 sm:p-8"}>
+      {!embedded && (
+        <div className="flex justify-between items-center mb-6">
+          <h2 className="text-xl sm:text-2xl font-bold text-transparent bg-clip-text bg-gradient-to-r from-purple-400 to-pink-400">
+            Evolución de Parámetros IA
+          </h2>
+          <button 
+            onClick={onClose}
+            className="p-2 bg-gray-800 hover:bg-gray-700 rounded-full text-gray-300 transition-colors"
+          >
+            <X size={24} />
+          </button>
+        </div>
+      )}
 
-      <div className="flex-1 grid grid-cols-1 lg:grid-cols-2 gap-4 sm:gap-8 min-h-0">
+      <div className={`flex-1 grid grid-cols-1 lg:grid-cols-2 ${embedded ? 'gap-4' : 'gap-4 sm:gap-8'} min-h-0`}>
         {/* Aggressiveness Chart */}
         <div className="bg-gray-900/50 border border-gray-800 rounded-2xl p-4 flex flex-col">
           <h3 className="text-sm font-bold text-orange-400 uppercase tracking-widest mb-4 text-center">Agresividad</h3>

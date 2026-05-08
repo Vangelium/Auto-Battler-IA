@@ -1,1 +1,50 @@
 @import "tailwindcss";
+
+/* Biome Animations */
+@keyframes nebula-shift {
+  from { background-position: 0% 50%; }
+  to { background-position: 100% 50%; }
+}
+
+@keyframes stars-twinkle {
+  0%, 100% { opacity: 0.3; }
+  50% { opacity: 0.8; }
+}
+
+@keyframes debris-float {
+  from { transform: translateY(0) rotate(0deg); }
+  to { transform: translateY(-100px) rotate(360deg); }
+}
+
+.biome-nebula {
+  background: radial-gradient(ellipse at bottom, #1b2735 0%, #090a0f 100%);
+  background-size: 200% 200%;
+  animation: nebula-shift 20s infinite alternate;
+}
+
+.biome-asteroid {
+  background: linear-gradient(135deg, #1a1510 0%, #2a2318 100%);
+}
+
+.biome-crystal {
+  background: radial-gradient(circle at center, #0f172a 0%, #020617 100%);
+}
+
+.biome-void {
+  background: #000;
+}
+
+.biome-cyber {
+  background: linear-gradient(to bottom, #064e3b, #022c22);
+}
+
+.wave-glass {
+  background: rgba(0, 0, 0, 0.6);
+  backdrop-filter: blur(8px);
+  border: 1px solid rgba(34, 211, 238, 0.3);
+}
+
+@theme {
+  --font-sans: "Inter", ui-sans-serif, system-ui, sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, monospace;
+}

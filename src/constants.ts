@@ -1,5 +1,72 @@
 import { RobotConfig } from './types';
 
+export interface BiomeConfig {
+  id: string;
+  name: string;
+  backgroundColor: string;
+  gridPattern: 'nebula' | 'asteroid' | 'crystal' | 'void' | 'cyber';
+  enemyModifiers: {
+    hpMultiplier: number;
+    speedMultiplier: number;
+    spawnRateBonus: number;
+  };
+  visualEffects: string[];
+  unlockWave: number;
+}
+
+export const BIOMES: BiomeConfig[] = [
+  {
+    id: 'nebula-prime',
+    name: 'Nebulosa Prime',
+    backgroundColor: '#0a0e27',
+    gridPattern: 'nebula',
+    enemyModifiers: { hpMultiplier: 1.0, speedMultiplier: 1.0, spawnRateBonus: 0 },
+    visualEffects: ['stars-twinkle', 'nebula-glow'],
+    unlockWave: 1,
+  },
+  {
+    id: 'asteroid-belt',
+    name: 'Cinturón de Asteroides',
+    backgroundColor: '#1a1510',
+    gridPattern: 'asteroid',
+    enemyModifiers: { hpMultiplier: 1.3, speedMultiplier: 0.9, spawnRateBonus: 0.1 },
+    visualEffects: ['debris-float', 'impact-sparks'],
+    unlockWave: 4,
+  },
+  {
+    id: 'crystal-core',
+    name: 'Núcleo de Cristal',
+    backgroundColor: '#0f1a2b',
+    gridPattern: 'crystal',
+    enemyModifiers: { hpMultiplier: 1.6, speedMultiplier: 1.2, spawnRateBonus: 0.2 },
+    visualEffects: ['crystal-refract', 'pulse-rings'],
+    unlockWave: 7,
+  },
+  {
+    id: 'void-edge',
+    name: 'Borde del Vacío',
+    backgroundColor: '#000000',
+    gridPattern: 'void',
+    enemyModifiers: { hpMultiplier: 2.0, speedMultiplier: 1.5, spawnRateBonus: 0.4 },
+    visualEffects: ['void-tear', 'gravity-warp'],
+    unlockWave: 10,
+  },
+  {
+    id: 'genesis-core',
+    name: 'Génesis',
+    backgroundColor: '#020617',
+    gridPattern: 'cyber',
+    enemyModifiers: { hpMultiplier: 3.5, speedMultiplier: 1.8, spawnRateBonus: 0.6 },
+    visualEffects: ['matrix-rain', 'digital-glitch'],
+    unlockWave: 100, // Desbloqueo inicial o por prestigio
+  },
+];
+
+export function getBiomeForWave(wave: number): BiomeConfig {
+  const unlocked = BIOMES.filter(b => b.unlockWave <= wave);
+  return unlocked[unlocked.length - 1] || BIOMES[0];
+}
+
 export const PROTECTIONS = [
   { id: 'prot_light', name: 'Blindaje Ligero', health: 80, radius: 5, color: '#10b981', cost: 50, type: 'light' as const },
   { id: 'prot_med', name: 'Blindaje Estándar', health: 120, radius: 7, color: '#f59e0b', cost: 100, type: 'standard' as const },
@@ -18,11 +85,73 @@ export const MOVEMENTS = [
   { id: 'mov_thrusters', name: 'Propulsores', speed: 0.84, cost: 200, type: 'thrusters' as const },
 ];
 
+export const CHIPS: import('./types').ChipDefinition[] = [
+  { 
+    id: 'chip_energy_shield', 
+    name: 'Núcleo de Iones', 
+    description: '+20 HP Mínimo, Desbloquea: Escudo de Energía', 
+    cost: 150, 
+    color: '#0ea5e9', // sky-500
+    statBonus: { health: 20 },
+    unlocksModifier: 'energy_shield'
+  },
+  { 
+    id: 'chip_emp', 
+    name: 'Condensador EMP', 
+    description: '+10 Daño, -10 CD Mínimo, Desbloquea: Pulso EMP', 
+    cost: 200, 
+    color: '#8b5cf6', // violet-500
+    statBonus: { damage: 10, cooldown: -10 },
+    unlocksModifier: 'emp'
+  },
+  { 
+    id: 'chip_dash', 
+    name: 'Propulsores de Evasión', 
+    description: '+0.1 Velocidad, Desbloquea Acción: Dash Cinetico', 
+    cost: 120, 
+    color: '#f59e0b', // amber-500
+    statBonus: { speed: 0.1 },
+    unlocksAction: 'dash'
+  },
+];
+
 export const SHOP_CATALOG = {
   protections: PROTECTIONS,
   weapons: WEAPONS,
   movements: MOVEMENTS,
+  chips: CHIPS,
 };
+
+export const SYNTHETIC_ORGANS: import('./types').SyntheticOrgan[] = [
+  { 
+    id: 'org_core_1', 
+    name: 'Núcleo Adaptativo', 
+    type: 'CORE', 
+    description: 'Mejora la tasa de regeneración de energía de combate.', 
+    bonusStats: { maxEnergy: 50 } 
+  },
+  { 
+    id: 'org_actuator_1', 
+    name: 'Actuador de Precisión', 
+    type: 'ACTUATOR', 
+    description: 'Optimiza la cadena de disparo, reduciendo CD en 10 unidades.', 
+    bonusStats: { cooldown: -10 } 
+  },
+  { 
+    id: 'org_sensory_1', 
+    name: 'Ocular de Largo Alcance', 
+    type: 'SENSORY', 
+    description: 'Aumenta el rango de percepción táctica (+50 unidades).', 
+    bonusStats: { viewRange: 50 } 
+  },
+  { 
+    id: 'org_metabolic_1', 
+    name: 'Metabolismo de Hierro', 
+    type: 'METABOLIC', 
+    description: 'Refuerza la integridad estructural +50 HP.', 
+    bonusStats: { health: 50 } 
+  },
+];
 
 export const ROBOT_CONFIGS: RobotConfig[] = [
   {
@@ -71,6 +200,9 @@ export const ROBOT_CONFIGS: RobotConfig[] = [
     radius: 7,
     chassisType: 'standard',
     weaponType: 'blaster',
-    locomotionType: 'bipedal'
+    locomotionType: 'bipedal',
+    logicChains: [
+      { trigger: 'on_low_health', action: 'flank', modifier: 'teleport' }
+    ]
   }
 ];
