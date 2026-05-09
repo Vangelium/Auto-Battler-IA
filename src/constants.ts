@@ -7,6 +7,8 @@ export const PROTECTIONS = [
   { id: 'part_chrono_core', name: 'Núcleo Cronos', health: 150, radius: 7, color: '#8b5cf6', cost: 400, type: 'standard' as const },
   { id: 'part_grav_projector', name: 'Proyector Gravitacional', health: 200, radius: 8, color: '#a855f7', cost: 500, type: 'heavy' as const },
   { id: 'part_phase_shield', name: 'Escudo de Fase Epico', health: 180, radius: 7, color: '#d946ef', cost: 600, type: 'standard' as const },
+  { id: 'part_cloak_module', name: 'Módulo de Sigilo', health: 60, radius: 5, color: '#475569', cost: 350, type: 'light' as const },
+  { id: 'part_nanobot_hive', name: 'Colmena de Nanobots', health: 100, radius: 6, color: '#ec4899', cost: 450, type: 'standard' as const },
 ];
 
 export const WEAPONS = [
@@ -14,6 +16,8 @@ export const WEAPONS = [
   { id: 'wpn_balanced', name: 'Cañón de Plasma', damage: 15, cooldown: 45, cost: 100, type: 'plasma' as const },
   { id: 'wpn_heavy', name: 'Rifle Gauss', damage: 25, cooldown: 80, cost: 200, type: 'gauss' as const },
   { id: 'part_kinetic_cannon', name: 'Cañón Cinético Absoluto', damage: 35, cooldown: 60, cost: 500, type: 'gauss' as const },
+  { id: 'part_assassin_blade', name: 'Filo de Plasma', damage: 45, cooldown: 100, cost: 400, type: 'blaster' as const },
+  { id: 'part_volatile_core', name: 'Núcleo Volátil', damage: 150, cooldown: 9999, cost: 300, type: 'plasma' as const },
 ];
 
 export const MOVEMENTS = [
@@ -21,6 +25,7 @@ export const MOVEMENTS = [
   { id: 'mov_legs', name: 'Bípedo', speed: 0.6, cost: 100, type: 'bipedal' as const },
   { id: 'mov_thrusters', name: 'Propulsores', speed: 0.84, cost: 200, type: 'thrusters' as const },
   { id: 'part_quantum_thruster', name: 'Motor Cuántico', speed: 1.2, cost: 600, type: 'thrusters' as const },
+  { id: 'part_spider_legs', name: 'Patas Arácnidas', speed: 0.75, cost: 350, type: 'bipedal' as const },
 ];
 
 export const SHOP_CATALOG = {
@@ -58,13 +63,49 @@ export const ROBOT_CONFIGS: RobotConfig[] = [
     cooldown: 35,
     color: '#10b981', // emerald-500
     aggressiveness: 0.4,
-    evasion: 0.8,
-    radius: 5,
+    evasion: 0.9,
+    radius: 7,
     chassisType: 'light',
+    weaponType: 'blaster',
+    locomotionType: 'thrusters',
+    parts: { system: 'part_phase_shield', weapon: 'wpn_fast', movement: 'mov_thrusters' },
+    robotAbilities: ['phase_shift', 'dash_burst']
+  },
+  {
+    id: 'stalker',
+    classId: 'stalker',
+    name: 'Sombra Acechante',
+    health: 60,
+    speed: 0.9,
+    damage: 45,
+    cooldown: 100,
+    color: '#475569',
+    aggressiveness: 1.0,
+    evasion: 0.7,
+    radius: 6,
+    chassisType: 'light',
+    weaponType: 'blaster',
+    locomotionType: 'bipedal',
+    parts: { system: 'part_cloak_module', weapon: 'part_assassin_blade', movement: 'part_spider_legs' },
+    robotAbilities: ['invisibility', 'assassin_strike']
+  },
+  {
+    id: 'medic',
+    classId: 'medic',
+    name: 'Unidad de Rescate',
+    health: 120,
+    speed: 0.65,
+    damage: 0,
+    cooldown: 50,
+    color: '#ec4899',
+    aggressiveness: 0.1,
+    evasion: 0.5,
+    radius: 7,
+    chassisType: 'standard',
     weaponType: 'plasma',
     locomotionType: 'thrusters',
-    parts: { system: 'part_radar', weapon: 'part_plasma', movement: 'part_propulsores' },
-    robotAbilities: ['tactical_vision', 'plasma_nova', 'dash_burst']
+    parts: { system: 'part_nanobot_hive', weapon: 'wpn_balanced', movement: 'mov_legs' },
+    robotAbilities: ['area_heal', 'nano_shield']
   },
   {
     id: 'balanced',

@@ -9,6 +9,7 @@ import { BattleHistoryManager } from './utils/BattleHistoryManager';
 import BattleHistoryPanel from './components/BattleHistoryPanel';
 import { generateAdvice, AdviceTip } from './utils/AdviceEngine';
 import PostBattleAdviceModal from './components/PostBattleAdviceModal';
+import { UnitIdentityManager } from './utils/UnitIdentityManager';
 
 let nextLogId = 0;
 
@@ -40,8 +41,19 @@ export default function App() {
   });
 
   const [customConfigs, setCustomConfigs] = useState<RobotConfig[]>(() => {
-    const saved = localStorage.getItem('customBlueprints');
-    return saved ? JSON.parse(saved) : [];
+    const savedCustom = localStorage.getItem('customBlueprints');
+    if (savedCustom) {
+      const parsed = JSON.parse(savedCustom);
+      if (parsed.length > 0) return parsed;
+    }
+    // Si no hay datos, inicializamos con los 4 robots base como "custom" para que el jugador empiece con algo y pueda borrarlos.
+    const initialConfigs = ROBOT_CONFIGS.map(c => ({
+      ...c,
+      id: `custom_${c.id}`,
+      classId: `custom_${c.id}` // Nueva identidad
+    }));
+    localStorage.setItem('customBlueprints', JSON.stringify(initialConfigs));
+    return initialConfigs;
   });
 
   const [workshopBaseConfig, setWorkshopBaseConfig] = useState<RobotConfig | null>(null);
@@ -91,17 +103,54 @@ export default function App() {
   };
 
   const handleDeleteCustomConfig = (id: string, refund: number) => {
+    console.log('🤖 PROTOCOLO DE DESGUACE INICIADO');
+    console.log('ID Objetivo:', id);
+    console.log('Reembolso:', refund);
+
+    setCustomConfigs(prev => {
+      const updated = prev.filter(c => c.id !== id);
+      console.log(`Estado Configs: ${prev.length} -> ${updated.length}`);
+      localStorage.setItem('customBlueprints', JSON.stringify(updated));
+      return updated;
+    });
+
     setDataShards(prev => {
       const next = prev + refund;
       localStorage.setItem('dataShards', next.toString());
       return next;
     });
-    
-    setCustomConfigs(prev => {
-      const next = prev.filter(c => c.id !== id);
-      localStorage.setItem('customBlueprints', JSON.stringify(next));
-      return next;
-    });
+
+    // 🧹 Limpieza Profunda: Identidades Psicológicas
+    try {
+      const rawIdentities = localStorage.getItem('unit_identities');
+      if (rawIdentities) {
+        const parsed = JSON.parse(rawIdentities);
+        let removedCount = 0;
+        Object.keys(parsed).forEach(key => {
+          if (key === id || parsed[key].robotId === id) {
+            delete parsed[key];
+            removedCount++;
+          }
+        });
+        if (removedCount > 0) {
+          localStorage.setItem('unit_identities', JSON.stringify(parsed));
+          console.log(`🧹 ${removedCount} identidades purgadas.`);
+        }
+      }
+    } catch (e) { console.error('Fallo purga identidades:', e); }
+
+    // 🧹 Limpieza Profunda: Estado del Vivero
+    try {
+      const rawIncubator = localStorage.getItem('incubator_state');
+      if (rawIncubator) {
+        const parsed = JSON.parse(rawIncubator);
+        if (parsed[id]) {
+          delete parsed[id];
+          localStorage.setItem('incubator_state', JSON.stringify(parsed));
+          console.log('🧹 Estado del Vivero limpiado.');
+        }
+      }
+    } catch (e) { console.error('Fallo purga vivero:', e); }
   };
 
   const handleUpdateCustomConfig = (updatedConfig: RobotConfig) => {
@@ -166,6 +215,14 @@ export default function App() {
           evasion: unit.evasion
         }));
       });
+
+      // 🧬 Actualizar identidad persistente de todas las unidades
+      const unitClassMap: Record<string, string> = {};
+      prevStats.forEach(unit => {
+        unitClassMap[unit.id] = unit.classId;
+      });
+      UnitIdentityManager.updateAfterBattle(summary, unitClassMap);
+
       return prevStats;
     });
 
@@ -223,19 +280,22 @@ export default function App() {
         {renderHeader()}
         <main className="flex-1 overflow-y-auto p-4 lg:p-8">
           <SetupScreen 
-            onDeploy={handleDeploy} 
-            dataShards={dataShards} 
-            customConfigs={customConfigs}
-            sessionConfig={sessionConfig}
-            onChangeSessionConfig={setSessionConfig}
-            playerInventory={playerInventory}
-            onBuyItem={handleBuyItem}
-            onOpenWorkshop={handleOpenWorkshop}
-            onSaveCustomConfig={handleSaveCustomConfig}
-            onDeleteCustomConfig={handleDeleteCustomConfig}
-            onUpdateCustomConfig={handleUpdateCustomConfig}
-            onViewHistory={() => setGameState('history')}
-          />
+          onDeploy={handleDeploy} 
+          dataShards={dataShards}
+          customConfigs={customConfigs}
+          playerInventory={playerInventory}
+          onBuyItem={handleBuyItem}
+          onOpenWorkshop={(base) => {
+            setWorkshopBaseConfig(base);
+            setGameState('workshop');
+          }}
+          onSaveCustomConfig={handleSaveCustomConfig}
+          onDeleteCustomConfig={handleDeleteCustomConfig}
+          onUpdateCustomConfig={handleUpdateCustomConfig}
+          onViewHistory={() => setGameState('history')}
+          sessionConfig={sessionConfig}
+          onChangeSessionConfig={setSessionConfig}
+        />
         </main>
       </div>
     );

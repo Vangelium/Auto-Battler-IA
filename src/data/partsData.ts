@@ -40,16 +40,16 @@ export const PARTS_DB: Record<string, GamePart> = {
       duration: 15
     }
   },
-  "part_bipedo": {
-    id: "part_bipedo", name: "Piernas Bípedas Estándar", slot: "MOVIMIENTO",
-    stats: { spd: 0.60, rad: 7 },
+  "part_spider_legs": {
+    id: "part_spider_legs", name: "Patas Arácnidas", slot: "MOVIMIENTO",
+    stats: { spd: 0.75, rad: 6 },
     activeAbility: {
-      id: "evasive_step", name: "Paso Evasivo", type: "ACTIVE",
-      effect: "Esquiva rápida. Coste: 20 OVR.",
-      visual: "Imagen residual gris",
-      ovrCost: 20,
-      cooldown: 200,
-      duration: 10
+      id: "climb_jump", name: "Salto Arácnido", type: "ACTIVE",
+      effect: "Salto rápido que ignora colisiones. Coste: 30 OVR.",
+      visual: "Icono de araña + estela púrpura",
+      ovrCost: 30,
+      cooldown: 250,
+      duration: 12
     }
   },
   
@@ -58,12 +58,18 @@ export const PARTS_DB: Record<string, GamePart> = {
     id: "part_blaster", name: "Blaster Rápido", slot: "ARMA",
     stats: { dmg: 10, cd: 25 },
     activeAbility: {
-      id: "overheat", name: "Sobrecalentamiento", type: "ACTIVE",
-      effect: "Doble cadencia temporal. Coste: 30 OVR.",
-      visual: "Arma brilla en rojo, proyectiles naranjas",
-      ovrCost: 30,
-      cooldown: 600,
-      duration: 180
+      id: "rapid_fire", name: "Fuego Rápido", type: "PASSIVE",
+      effect: "Probabilidad de disparo doble.",
+      visual: "Icono de bala doble"
+    }
+  },
+  "part_assassin_blade": {
+    id: "part_assassin_blade", name: "Filo de Plasma", slot: "ARMA",
+    stats: { dmg: 45, cd: 100 },
+    activeAbility: {
+      id: "shadow_strike", name: "Golpe de Sombra", type: "PASSIVE",
+      effect: "+50% daño si ataca desde sigilo.",
+      visual: "Destello blanco en el filo"
     }
   },
   "part_plasma": {
@@ -103,10 +109,34 @@ export const PARTS_DB: Record<string, GamePart> = {
     activeAbility: {
       id: "stasis_shield", name: "Escudo Estático", type: "ACTIVE",
       effect: "Escudo que absorbe 1 impacto fuerte. Coste: 35 OVR.",
-      visual: "Cúpula de panal azul",
+      visual: "Escudo hexagonal azul",
       ovrCost: 35,
       cooldown: 700,
       duration: 120
+    }
+  },
+  "part_cloak_module": {
+    id: "part_cloak_module", name: "Módulo de Sigilo", slot: "SISTEMA",
+    stats: { spd: 0.1, rad: -1 },
+    activeAbility: {
+      id: "stealth_field", name: "Campo de Sigilo", type: "ACTIVE",
+      effect: "Vuelve al robot invisible por 5s. Se rompe al atacar. Coste: 50 OVR.",
+      visual: "Icono de ojo tachado + transparencia",
+      ovrCost: 50,
+      cooldown: 600,
+      duration: 300
+    }
+  },
+  "part_nanobot_hive": {
+    id: "part_nanobot_hive", name: "Colmena de Nanobots", slot: "SISTEMA",
+    stats: { hp: 50 },
+    activeAbility: {
+      id: "nano_repair", name: "Nanorreparación", type: "ACTIVE",
+      effect: "Repara 15 HP/s a aliados cercanos. Coste: 40 OVR.",
+      visual: "Cúpula rosa + partículas de cruz",
+      ovrCost: 40,
+      cooldown: 450,
+      duration: 180
     }
   },
   "part_overclocker": {
