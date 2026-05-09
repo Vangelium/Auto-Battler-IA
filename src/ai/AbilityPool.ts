@@ -121,65 +121,40 @@ export const AVAILABLE_ABILITIES: BaseAbility[] = [
     isChannelled: false,
     breaksOnHit: false
   },
-  // === HABILIDADES ÉPICAS ===
   {
-    id: 'temporal_shift',
-    name: 'Salto Temporal',
-    type: 'Action',
-    ovrCost: 60,
-    cooldown: 600,
-    duration: 24, // 0.4s a 60fps
-    tags: ['survival', 'mobility'],
-    effectParams: {},
-    isChannelled: false,
-    breaksOnHit: false
-  },
-  {
-    id: 'gravity_well',
-    name: 'Pozo de Gravedad',
-    type: 'Action',
-    ovrCost: 70,
-    cooldown: 800,
-    duration: 90,
-    tags: ['control', 'anti-swarm'],
-    effectParams: {},
-    isChannelled: false,
-    breaksOnHit: false
-  },
-  {
-    id: 'phase_barrier',
-    name: 'Barrera de Fase',
+    id: 'spawn_progeny',
+    name: 'Parto de Drones',
     type: 'Action',
     ovrCost: 50,
-    cooldown: 500,
-    duration: 150,
-    tags: ['survival'],
-    effectParams: {},
+    cooldown: 1800,
+    duration: 60,
+    tags: ['utility', 'control'],
+    effectParams: { droneCount: 3, droneLifespan: 600 },
+    isChannelled: true,
+    breaksOnHit: true
+  },
+  {
+    id: 'bio_resonance',
+    name: 'Resonancia Colmena',
+    type: 'Modifier',
+    ovrCost: 20,
+    cooldown: 600,
+    duration: 300,
+    tags: ['utility', 'survival'],
+    effectParams: { resistancePerAlly: 0.1, maxNearby: 5 },
     isChannelled: false,
     breaksOnHit: false
   },
   {
-    id: 'kinetic_burst',
-    name: 'Ráfaga Cinética',
+    id: 'collapse_fusion',
+    name: 'Colapso de Fusión',
     type: 'Action',
-    ovrCost: 80,
-    cooldown: 700,
-    duration: 1,
-    tags: ['burst', 'anti-swarm'],
-    effectParams: {},
-    isChannelled: false,
-    breaksOnHit: false
-  },
-  {
-    id: 'quantum_leap',
-    name: 'Salto Cuántico',
-    type: 'Action',
-    ovrCost: 60,
-    cooldown: 450,
-    duration: 20,
-    tags: ['mobility', 'control'],
-    effectParams: {},
-    isChannelled: false,
-    breaksOnHit: false
+    ovrCost: 0, // Costs energy/trauma instead
+    cooldown: 3600,
+    duration: 120,
+    tags: ['utility', 'burst'],
+    effectParams: { fusionRadius: 100, minResonance: 0.7 },
+    isChannelled: true,
+    breaksOnHit: true
   }
 ];

@@ -1,6 +1,7 @@
 import React from 'react';
+import { X, Shield, Crosshair, Zap, Cpu } from 'lucide-react';
+import { SHOP_CATALOG } from '../constants';
 import { PARTS_DB } from '../data/partsData';
-import { X } from 'lucide-react';
 
 interface PartsSelectorModalProps {
   isOpen: boolean;
@@ -10,76 +11,112 @@ interface PartsSelectorModalProps {
   onClose: () => void;
 }
 
-export default function PartsSelectorModal({ isOpen, activeSlot, currentPartId, onSelectPart, onClose }: PartsSelectorModalProps) {
+export default function PartsSelectorModal({
+  isOpen,
+  activeSlot,
+  currentPartId,
+  onSelectPart,
+  onClose
+}: PartsSelectorModalProps) {
   if (!isOpen || !activeSlot) return null;
 
-  // Filter parts by the currently active slot
-  const availableParts = Object.values(PARTS_DB).filter(part => part.slot === activeSlot);
+  const getSlotIcon = () => {
+    switch (activeSlot) {
+      case 'SISTEMA': return <Cpu className="text-purple-400" size={24} />;
+      case 'ARMA': return <Crosshair className="text-red-400" size={24} />;
+      case 'MOVIMIENTO': return <Zap className="text-blue-400" size={24} />;
+      default: return null;
+    }
+  };
 
-  const slotColor = activeSlot === 'SISTEMA' ? 'text-blue-400 border-blue-500' : activeSlot === 'ARMA' ? 'text-red-400 border-red-500' : 'text-yellow-400 border-yellow-500';
+  const getAvailableParts = () => {
+    switch (activeSlot) {
+      case 'SISTEMA': return SHOP_CATALOG.protections; // Using protections as systems in this context
+      case 'ARMA': return SHOP_CATALOG.weapons;
+      case 'MOVIMIENTO': return SHOP_CATALOG.movements;
+      default: return [];
+    }
+  };
+
+  const parts = getAvailableParts();
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/80 backdrop-blur-sm animate-in fade-in duration-200">
-      <div 
-        className={`bg-gray-900 border-2 rounded-2xl w-full max-w-4xl shadow-2xl overflow-hidden flex flex-col max-h-[85vh] ${slotColor}`}
-      >
-        <div className="p-4 border-b border-gray-800 flex justify-between items-center bg-gray-950">
-          <h2 className="text-xl font-bold flex items-center gap-2">
-            Catálogo de Hardware: <span className="text-white">{activeSlot}</span>
-          </h2>
-          <button onClick={onClose} className="p-2 text-gray-500 hover:text-white transition-colors bg-gray-800 rounded-lg">
+    <div className="fixed inset-0 z-[200] flex items-center justify-center p-4 bg-black/80 backdrop-blur-md">
+      <div className="bg-gray-900 border border-gray-700 w-full max-w-2xl rounded-3xl overflow-hidden shadow-2xl flex flex-col max-h-[80vh]">
+        {/* Header */}
+        <div className="p-6 border-b border-gray-800 flex items-center justify-between bg-gray-900/50">
+          <div className="flex items-center gap-4">
+            <div className="p-3 bg-gray-800 rounded-2xl border border-gray-700">
+              {getSlotIcon()}
+            </div>
+            <div>
+              <h2 className="text-xl font-bold text-white uppercase tracking-tight">Seleccionar {activeSlot}</h2>
+              <p className="text-xs text-gray-500 font-mono">MODULO DE COMPONENTES BIOSINTETICOS</p>
+            </div>
+          </div>
+          <button 
+            onClick={onClose}
+            className="p-2 bg-gray-800 hover:bg-gray-700 text-gray-400 hover:text-white rounded-full transition-all"
+          >
             <X size={20} />
           </button>
         </div>
 
-        <div className="p-6 overflow-y-auto custom-scrollbar">
-          <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
-            {availableParts.map(part => {
-              const isEquipped = part.id === currentPartId;
-              return (
-                <div 
-                  key={part.id}
-                  onClick={() => { onSelectPart(part.id); onClose(); }}
-                  className={`relative p-4 rounded-xl border transition-all cursor-pointer group flex flex-col h-full 
-                    ${isEquipped ? 'bg-gray-800 border-white shadow-[0_0_15px_rgba(255,255,255,0.2)]' : 'bg-gray-800/40 border-gray-700 hover:border-gray-500 hover:bg-gray-700'}`}
-                >
-                  {isEquipped && (
-                     <div className="absolute top-0 right-0 bg-white text-black text-[10px] font-bold px-2 py-0.5 rounded-bl-lg rounded-tr-xl">
-                       EQUIPADO
-                     </div>
-                  )}
-                  <h3 className="font-bold text-lg text-gray-100 mb-2">{part.name}</h3>
-                  
-                  <div className="flex gap-2 mb-3">
-                    {Object.entries(part.stats).map(([k, v]) => (
-                      <span key={k} className="text-xs font-mono bg-gray-950 text-emerald-400 px-2 py-0.5 rounded border border-gray-800">
-                        {k.toUpperCase()}: {v}
-                      </span>
-                    ))}
+        {/* Content */}
+        <div className="flex-1 overflow-y-auto p-6 grid grid-cols-1 sm:grid-cols-2 gap-4 custom-scrollbar">
+          {parts.map((part) => {
+            const isSelected = part.id === currentPartId;
+            const fullPart = PARTS_DB[part.id];
+            
+            return (
+              <button
+                key={part.id}
+                onClick={() => onSelectPart(part.id)}
+                className={`flex flex-col p-4 rounded-2xl border transition-all text-left group relative overflow-hidden ${
+                  isSelected 
+                    ? 'bg-blue-600/20 border-blue-500 shadow-[0_0_20px_rgba(59,130,246,0.2)]' 
+                    : 'bg-gray-800/40 border-gray-700 hover:border-gray-500 hover:bg-gray-800'
+                }`}
+              >
+                {isSelected && (
+                  <div className="absolute top-0 right-0 p-2 text-blue-400">
+                    <Shield size={16} />
                   </div>
-
-                  <div className="mt-auto border-t border-gray-700/50 pt-3">
-                     <div className="flex items-center justify-between mb-1">
-                        <span className="text-[10px] font-bold bg-gray-700 px-1.5 py-0.5 rounded text-white">{part.activeAbility.type}</span>
-                        {part.activeAbility.ovrCost && (
-                          <span className="text-[10px] font-mono text-purple-400">Coste: {part.activeAbility.ovrCost} OVR</span>
-                        )}
-                     </div>
-                     <h4 className="text-sm font-bold text-emerald-300">{part.activeAbility.name}</h4>
-                     <p className="text-xs text-gray-400 mt-1 line-clamp-2" title={part.activeAbility.effect}>
-                       {part.activeAbility.effect}
-                     </p>
+                )}
+                
+                <div className="flex items-center gap-3 mb-3">
+                  <div 
+                    className="w-10 h-10 rounded-xl flex items-center justify-center text-white"
+                    style={{ backgroundColor: (part as any).color || '#4B5563' }}
+                  >
+                    {activeSlot[0]}
+                  </div>
+                  <div>
+                    <div className="text-sm font-bold text-white group-hover:text-blue-300 transition-colors">{part.name}</div>
+                    <div className="text-[10px] text-gray-500 font-mono uppercase">REF: {part.id.slice(0, 8)}</div>
                   </div>
                 </div>
-              );
-            })}
-            
-            {availableParts.length === 0 && (
-              <div className="col-span-full py-12 text-center text-gray-500">
-                No hay piezas disponibles en esta categoría.
-              </div>
-            )}
-          </div>
+
+                <div className="mt-auto flex flex-wrap gap-2">
+                   {fullPart?.health && (
+                     <div className="px-2 py-1 bg-gray-950/50 rounded-lg text-[9px] font-mono text-emerald-400 border border-emerald-500/20">
+                       HP +{fullPart.health}
+                     </div>
+                   )}
+                   {fullPart?.damage && (
+                     <div className="px-2 py-1 bg-gray-950/50 rounded-lg text-[9px] font-mono text-red-400 border border-red-500/20">
+                       DMG +{fullPart.damage}
+                     </div>
+                   )}
+                   {fullPart?.speed && (
+                     <div className="px-2 py-1 bg-gray-950/50 rounded-lg text-[9px] font-mono text-blue-400 border border-blue-500/20">
+                       SPD +{fullPart.speed}
+                     </div>
+                   )}
+                </div>
+              </button>
+            );
+          })}
         </div>
       </div>
     </div>

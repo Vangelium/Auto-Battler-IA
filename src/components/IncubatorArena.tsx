@@ -9,7 +9,7 @@ interface IncubatorArenaProps {
   logs?: ViveroLogEntry[];
 }
 
-type BehaviorState = 'IDLE' | 'PATROL' | 'OBSERVE' | 'REPAIR' | 'SPARRING';
+type BehaviorState = 'IDLE' | 'PATROL' | 'OBSERVE' | 'REPAIR' | 'SPARRING' | 'WANDER';
 
 interface SimRobot {
   id: string;
@@ -221,9 +221,9 @@ export default function IncubatorArena({ robots, identities, logs }: IncubatorAr
 
       const padX = 160;
       const padY = 120;
-      const clampTarget = (tx: number, ty: number) => ({
-        x: Math.max(padX, Math.min(width - padX, tx)),
-        y: Math.max(padY, Math.min(height - padY, ty))
+      const clampToArena = (tx: number, ty: number, r: number = 0) => ({
+        x: Math.max(padX + r, Math.min(width - padX - r, tx)),
+        y: Math.max(padY + r, Math.min(height - padY - r, ty))
       });
       
       // Core (Respawn / Idle)
@@ -468,18 +468,18 @@ export default function IncubatorArena({ robots, identities, logs }: IncubatorAr
                 }
                 targetAngle = Math.atan2(lookDistY - r.y, lookDistX - r.x);
               }
-           } else if (r.behaviorState === 'PATROL') {
-             const angle = Math.random() * Math.PI * 2;
-             const outerDist = Math.min(width, height) * 0.4;
-             const c = clampTarget(centerX + Math.cos(angle) * outerDist, centerY + Math.sin(angle) * outerDist);
-             r.targetX = c.x;
-             r.targetY = c.y;
+            } else if (r.behaviorState === 'PATROL') {
+              const angle = Math.random() * Math.PI * 2;
+              const outerDist = Math.min(width, height) * 0.4;
+              const c = clampToArena(centerX + Math.cos(angle) * outerDist, centerY + Math.sin(angle) * outerDist);
+              r.targetX = c.x;
+              r.targetY = c.y;
            } else if (r.behaviorState === 'SPARRING') {
              // Terminó un "intercambio" de sparring. Puede aburrirse y salir del estado.
              if (Math.random() < 0.3) {
                r.stateTimer = 0; // Forzar salida limpia
              } else {
-               const c = clampTarget(r.targetX + (Math.random() - 0.5) * 120, r.targetY + (Math.random() - 0.5) * 120);
+               const c = clampToArena(r.targetX + (Math.random() - 0.5) * 120, r.targetY + (Math.random() - 0.5) * 120);
                r.targetX = c.x;
                r.targetY = c.y;
              }
@@ -510,7 +510,7 @@ export default function IncubatorArena({ robots, identities, logs }: IncubatorAr
         if (r.stagnationTimer > 60) {
            // Forzar salida masiva del vector estancado
            const escapeAngle = Math.random() * Math.PI * 2;
-           const c = clampTarget(r.x + Math.cos(escapeAngle) * 150, r.y + Math.sin(escapeAngle) * 150);
+           const c = clampToArena(r.x + Math.cos(escapeAngle) * 150, r.y + Math.sin(escapeAngle) * 150);
            r.targetX = c.x;
            r.targetY = c.y;
            r.stagnationTimer = 0;

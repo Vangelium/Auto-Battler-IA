@@ -1,5 +1,72 @@
 import { RobotConfig } from './types';
 
+export interface BiomeConfig {
+  id: string;
+  name: string;
+  backgroundColor: string;
+  gridPattern: 'nebula' | 'asteroid' | 'crystal' | 'void' | 'cyber';
+  enemyModifiers: {
+    hpMultiplier: number;
+    speedMultiplier: number;
+    spawnRateBonus: number;
+  };
+  visualEffects: string[];
+  unlockWave: number;
+}
+
+export const BIOMES: BiomeConfig[] = [
+  {
+    id: 'nebula-prime',
+    name: 'Nebulosa Prime',
+    backgroundColor: '#0a0e27',
+    gridPattern: 'nebula',
+    enemyModifiers: { hpMultiplier: 1.0, speedMultiplier: 1.0, spawnRateBonus: 0 },
+    visualEffects: ['stars-twinkle', 'nebula-glow'],
+    unlockWave: 1,
+  },
+  {
+    id: 'asteroid-belt',
+    name: 'Cinturón de Asteroides',
+    backgroundColor: '#1a1510',
+    gridPattern: 'asteroid',
+    enemyModifiers: { hpMultiplier: 1.3, speedMultiplier: 0.9, spawnRateBonus: 0.1 },
+    visualEffects: ['debris-float', 'impact-sparks'],
+    unlockWave: 4,
+  },
+  {
+    id: 'crystal-core',
+    name: 'Núcleo de Cristal',
+    backgroundColor: '#0f1a2b',
+    gridPattern: 'crystal',
+    enemyModifiers: { hpMultiplier: 1.6, speedMultiplier: 1.2, spawnRateBonus: 0.2 },
+    visualEffects: ['crystal-refract', 'pulse-rings'],
+    unlockWave: 7,
+  },
+  {
+    id: 'void-edge',
+    name: 'Borde del Vacío',
+    backgroundColor: '#000000',
+    gridPattern: 'void',
+    enemyModifiers: { hpMultiplier: 2.0, speedMultiplier: 1.5, spawnRateBonus: 0.4 },
+    visualEffects: ['void-tear', 'gravity-warp'],
+    unlockWave: 10,
+  },
+  {
+    id: 'genesis-core',
+    name: 'Génesis',
+    backgroundColor: '#020617',
+    gridPattern: 'cyber',
+    enemyModifiers: { hpMultiplier: 3.5, speedMultiplier: 1.8, spawnRateBonus: 0.6 },
+    visualEffects: ['matrix-rain', 'digital-glitch'],
+    unlockWave: 100, // Desbloqueo inicial o por prestigio
+  },
+];
+
+export function getBiomeForWave(wave: number): BiomeConfig {
+  const unlocked = BIOMES.filter(b => b.unlockWave <= wave);
+  return unlocked[unlocked.length - 1] || BIOMES[0];
+}
+
 export const PROTECTIONS = [
   { id: 'prot_light', name: 'Blindaje Ligero', health: 80, radius: 5, color: '#10b981', cost: 50, type: 'light' as const },
   { id: 'prot_med', name: 'Blindaje Estándar', health: 120, radius: 7, color: '#f59e0b', cost: 100, type: 'standard' as const },
@@ -28,11 +95,73 @@ export const MOVEMENTS = [
   { id: 'part_spider_legs', name: 'Patas Arácnidas', speed: 0.75, cost: 350, type: 'bipedal' as const },
 ];
 
+export const CHIPS: import('./types').ChipDefinition[] = [
+  { 
+    id: 'chip_energy_shield', 
+    name: 'Núcleo de Iones', 
+    description: '+20 HP Mínimo, Desbloquea: Escudo de Energía', 
+    cost: 150, 
+    color: '#0ea5e9', // sky-500
+    statBonus: { health: 20 },
+    unlocksModifier: 'energy_shield'
+  },
+  { 
+    id: 'chip_emp', 
+    name: 'Condensador EMP', 
+    description: '+10 Daño, -10 CD Mínimo, Desbloquea: Pulso EMP', 
+    cost: 200, 
+    color: '#8b5cf6', // violet-500
+    statBonus: { damage: 10, cooldown: -10 },
+    unlocksModifier: 'emp'
+  },
+  { 
+    id: 'chip_dash', 
+    name: 'Propulsores de Evasión', 
+    description: '+0.1 Velocidad, Desbloquea Acción: Dash Cinetico', 
+    cost: 120, 
+    color: '#f59e0b', // amber-500
+    statBonus: { speed: 0.1 },
+    unlocksAction: 'dash'
+  },
+];
+
 export const SHOP_CATALOG = {
   protections: PROTECTIONS,
   weapons: WEAPONS,
   movements: MOVEMENTS,
+  chips: CHIPS,
 };
+
+export const SYNTHETIC_ORGANS: import('./types').SyntheticOrgan[] = [
+  { 
+    id: 'org_core_1', 
+    name: 'Núcleo Adaptativo', 
+    type: 'CORE', 
+    description: 'Mejora la tasa de regeneración de energía de combate.', 
+    bonusStats: { maxEnergy: 50 } 
+  },
+  { 
+    id: 'org_actuator_1', 
+    name: 'Actuador de Precisión', 
+    type: 'ACTUATOR', 
+    description: 'Optimiza la cadena de disparo, reduciendo CD en 10 unidades.', 
+    bonusStats: { cooldown: -10 } 
+  },
+  { 
+    id: 'org_sensory_1', 
+    name: 'Ocular de Largo Alcance', 
+    type: 'SENSORY', 
+    description: 'Aumenta el rango de percepción táctica (+50 unidades).', 
+    bonusStats: { viewRange: 50 } 
+  },
+  { 
+    id: 'org_metabolic_1', 
+    name: 'Metabolismo de Hierro', 
+    type: 'METABOLIC', 
+    description: 'Refuerza la integridad estructural +50 HP.', 
+    bonusStats: { health: 50 } 
+  },
+];
 
 export const ROBOT_CONFIGS: RobotConfig[] = [
   {
@@ -49,9 +178,7 @@ export const ROBOT_CONFIGS: RobotConfig[] = [
     radius: 9,
     chassisType: 'heavy',
     weaponType: 'gauss',
-    locomotionType: 'tracks',
-    parts: { system: 'part_stasis', weapon: 'part_gauss', movement: 'part_orugas' },
-    robotAbilities: ['stasis_shield', 'gauss_pierce', 'stab_mode']
+    locomotionType: 'tracks'
   },
   {
     id: 'agile',
@@ -122,55 +249,8 @@ export const ROBOT_CONFIGS: RobotConfig[] = [
     chassisType: 'standard',
     weaponType: 'blaster',
     locomotionType: 'bipedal',
-    parts: { system: 'part_overclocker', weapon: 'part_blaster', movement: 'part_bipedo' },
-    robotAbilities: ['overclock', 'overheat', 'evasive_step']
+    logicChains: [
+      { trigger: 'on_low_health', action: 'flank', modifier: 'teleport' }
+    ]
   }
 ];
-
-import { VisualBiome } from './types';
-
-export const VISUAL_BIOMES: Record<string, VisualBiome> = {
-  industrial: {
-    id: 'industrial',
-    name: 'Industrial',
-    floor: '#111827', // gray-950
-    grid: '#1f2937',  // gray-800
-    wallTop: '#4b5563', // gray-600
-    wallSide: '#1f2937', // gray-800
-    glow: '#3b82f6', // blue-500
-    particles: '#fbbf24', // amber-400 (sparks)
-    decorations: ['pipe', 'bolt', 'oil_stain'],
-    wallType: 'plated',
-    floorPattern: 'grid',
-    ambientEffect: 'steam'
-  },
-  neon: {
-    id: 'neon',
-    name: 'Neón City',
-    floor: '#020617', // slate-950
-    grid: '#1e1b4b',  // indigo-950
-    wallTop: '#818cf8', // indigo-400
-    wallSide: '#312e81', // indigo-900
-    glow: '#f472b6', // pink-400
-    particles: '#f472b6', // pink-400
-    decorations: ['cable', 'hologram', 'trash'],
-    wallType: 'cyber',
-    floorPattern: 'tiles',
-    ambientEffect: 'rain'
-  },
-  desert: {
-    id: 'desert',
-    name: 'Zona Árida',
-    floor: '#451a03', // orange-950
-    grid: '#78350f',  // orange-900
-    wallTop: '#d97706', // amber-600
-    wallSide: '#78350f', // orange-900
-    glow: '#f59e0b', // amber-500
-    particles: '#f59e0b', // amber-500
-    decorations: ['rock', 'crack', 'bone'],
-    wallType: 'organic',
-    floorPattern: 'cracks',
-    ambientEffect: 'sandstorm'
-  }
-};
-

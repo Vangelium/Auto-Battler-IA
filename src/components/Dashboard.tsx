@@ -1,9 +1,14 @@
 import React, { useEffect, useRef, useState } from 'react';
 import Arena from './Arena';
+import Workshop from './Workshop';
+import PrestigeModal from './PrestigeModal';
 import { RobotConfig, RobotState, LogMessage } from '../types';
-import { Activity, ShieldAlert, Cpu, LineChart as LineChartIcon } from 'lucide-react';
+import { Activity, ShieldAlert, Cpu, LineChart as LineChartIcon, Swords, BarChart2, Terminal, X, ChevronRight, ChevronLeft, LayoutDashboard, Settings, ScrollText, Dna, BookOpen, Layers } from 'lucide-react';
+import { motion, AnimatePresence } from 'framer-motion';
 import AIVisualizer from './AIVisualizer';
-import PostBattleStats from './PostBattleStats';
+import { getEffectiveHealthMax } from '../utils/robotStats';
+import UnitDetailsModal from './UnitDetailsModal';
+import { TacticalScribe } from '../ai/TacticalScribe';
 
 interface DashboardProps {
   activeUnitsConfig: RobotConfig[];
@@ -11,12 +16,19 @@ interface DashboardProps {
   activeUnitsStats: RobotState[];
   onLog: (msg: string, type: 'info' | 'combat' | 'learning') => void;
   onStatsUpdate: (units: RobotState[]) => void;
-  onGameOver: (summary: import('../types').BattleSummary) => void;
+  onReward: (amount: number) => void;
+  onGameOver: (winner: string, winningTeam: string) => void;
   winner: string | null;
-  summary: import('../types').BattleSummary | null;
   onRestart: () => void;
-  key?: number;
+  onSaveConfig: (newConfig: RobotConfig, cost: number) => void;
+  onPrestige: () => void;
+  prestige: { count: number, bonusSlots: number, fragmentMultiplier: number };
+  roomId?: string | null;
+  isMultiplayer?: boolean;
+  dataShards: number;
 }
+
+type Tab = 'stats' | 'logs' | 'lab' | 'ai' | 'doctrines' | 'bio' | 'none';
 
 export default function Dashboard({
   activeUnitsConfig,
@@ -24,216 +36,234 @@ export default function Dashboard({
   activeUnitsStats,
   onLog,
   onStatsUpdate,
+  onReward,
   onGameOver,
   winner,
-  summary,
-  onRestart
+  onRestart,
+  onSaveConfig,
+  onPrestige,
+  prestige,
+  roomId,
+  isMultiplayer,
+  dataShards
 }: DashboardProps) {
   const logsEndRef = useRef<HTMLDivElement>(null);
-  const [showVisualizer, setShowVisualizer] = useState(false);
+  const [activeTab, setActiveTab] = useState<Tab>('none');
+  const [selectedRobotId, setSelectedRobotId] = useState<string | null>(null);
+  const [showUnitDetails, setShowUnitDetails] = useState(false);
+  const [waveState, setWaveState] = useState<'downtime'|'active'>('active');
+  const [triggerWave, setTriggerWave] = useState<number>(0);
+  
+  const selectedRobot = React.useMemo(() => {
+    if (!selectedRobotId) return activeUnitsConfig[0] || null;
+    const config = activeUnitsConfig.find(u => u.id === selectedRobotId);
+    if (config) return config;
+    const state = activeUnitsStats.find(s => s.id === selectedRobotId);
+    if (state) {
+      return { id: state.id, name: state.name || 'Unidad Hostil', health: state.health, speed: state.speed, damage: state.damage, color: state.team === 'enemy' ? '#ef4444' : '#3b82f6', team: state.team as any, aggressiveness: state.aggressiveness, evasion: state.evasion, configVersion: 1 } as RobotConfig;
+    }
+    return activeUnitsConfig[0] || null;
+  }, [selectedRobotId, activeUnitsConfig, activeUnitsStats]);
+  
+  const [showPrestigeModal, setShowPrestigeModal] = useState(false);
+  const [currentWave, setCurrentWave] = useState(1);
   const [aiHistory, setAiHistory] = useState<{time: number, playerAgg: number, playerEva: number, enemyAgg: number, enemyEva: number}[]>([]);
   const startTimeRef = useRef<number>(Date.now());
 
-  useEffect(() => {
-    logsEndRef.current?.scrollIntoView({ behavior: 'smooth' });
-  }, [logs]);
-
-  // Track AI history (Simplified for multi-entity, tracking first player and first enemy)
-  useEffect(() => {
-    if (activeUnitsStats.length >= 2 && !winner) {
-      const player = activeUnitsStats.find(u => u.id.startsWith('player'));
-      const enemy = activeUnitsStats.find(u => u.id.startsWith('enemy'));
-      
-      if (player && enemy) {
-        setAiHistory(prev => {
-          const now = Date.now() - startTimeRef.current;
-          if (prev.length > 0 && now - prev[prev.length - 1].time < 200) {
-            return prev;
-          }
-          return [...prev, {
-            time: now,
-            playerAgg: player.aggressiveness,
-            playerEva: player.evasion,
-            enemyAgg: enemy.aggressiveness,
-            enemyEva: enemy.evasion
-          }];
-        });
-      }
-    }
-  }, [activeUnitsStats, winner]);
-
   const renderTelemetry = (title: string, stats: RobotState | null, isEnemy: boolean = false) => {
     if (!stats) return null;
-    const hpPercent = Math.max(0, (stats.currentHealth / stats.health) * 100);
-    const overloadPercent = Math.max(0, Math.min(100, stats.overload || 0));
-
     return (
-      <div className={`flex-1 sm:w-48 p-1.5 sm:p-2 rounded-lg sm:rounded-xl backdrop-blur-md border ${isEnemy ? 'border-red-900/30 bg-red-950/40' : 'border-blue-900/30 bg-blue-950/40'} shadow-md`}>
-        <h3 className="text-[9px] sm:text-[10px] font-bold uppercase tracking-wider mb-1 sm:mb-1.5 text-gray-300 flex items-center gap-1 truncate">
+      <div key={stats.id} className={`flex-1 p-3 rounded-xl backdrop-blur-md border ${isEnemy ? 'border-red-900/30 bg-red-950/40' : 'border-blue-900/30 bg-blue-950/40'} shadow-md`}>
+        <h3 className={`text-[10px] font-bold uppercase tracking-wider mb-2 text-gray-300 flex items-center gap-1.5 truncate`}>
           {isEnemy ? <ShieldAlert size={12} className="text-red-400 flex-shrink-0" /> : <Activity size={12} className="text-blue-400 flex-shrink-0" />}
-          <span className="truncate">{title} <span className="hidden sm:inline">({stats.name})</span></span>
+          <span className="truncate">{title} ({stats.name})</span>
         </h3>
-        
-        <div className="space-y-1 sm:space-y-1.5">
-          <div>
-            <div className="flex justify-between text-[7px] sm:text-[8px] mb-0.5">
-              <span className="text-gray-400 hidden sm:inline">Integridad</span>
-              <span className="text-gray-400 sm:hidden">HP</span>
-              <span className="font-mono">{Math.ceil(stats.currentHealth)}</span>
-            </div>
-            <div className="w-full bg-gray-900/80 rounded-full h-1">
-              <div 
-                className={`h-1 rounded-full ${isEnemy ? 'bg-red-500' : 'bg-green-500'} shadow-[0_0_8px_currentColor]`} 
-                style={{ width: `${hpPercent}%`, transition: 'width 0.2s ease-out' }}
-              />
-            </div>
-          </div>
-
-          {!isEnemy && (
-            <div>
-              <div className="flex justify-between text-[7px] sm:text-[8px] mb-0.5">
-                <span className="text-purple-400 hidden sm:inline">Sobrecarga</span>
-                <span className="text-purple-400 sm:hidden">OVR</span>
-                <span className="font-mono text-purple-300">{Math.floor(overloadPercent)}%</span>
-              </div>
-              <div className="w-full bg-gray-900/80 rounded-full h-1">
-                <div 
-                  className="h-1 rounded-full bg-purple-500 shadow-[0_0_8px_currentColor]" 
-                  style={{ width: `${overloadPercent}%`, transition: 'width 0.2s linear' }}
-                />
-              </div>
-            </div>
-          )}
-
-          <div className="grid grid-cols-2 gap-1 sm:gap-2 pt-1 border-t border-gray-800/50">
-            <div>
-              <div className="text-[6px] sm:text-[7px] text-gray-500 uppercase">AGR</div>
-              <div className="font-mono text-[8px] sm:text-[9px] text-orange-400">{stats.aggressiveness.toFixed(2)}</div>
-            </div>
-            <div>
-              <div className="text-[6px] sm:text-[7px] text-gray-500 uppercase">EVA</div>
-              <div className="font-mono text-[8px] sm:text-[9px] text-teal-400">{stats.evasion.toFixed(2)}</div>
-            </div>
-          </div>
-        </div>
       </div>
     );
   };
 
   return (
-    <div className="flex flex-col w-screen h-screen bg-gray-950 overflow-hidden font-sans text-gray-100">
-      {/* Top HUD */}
-      <div className="flex-none p-1 sm:p-2 z-10 flex flex-col sm:flex-row justify-between items-start gap-1 sm:gap-2 bg-gray-950/80 border-b border-gray-800/50 shadow-md">
-        
-        {/* Header / Title (Hidden on mobile) */}
-        <div className="hidden sm:flex bg-gray-900/60 border border-gray-700/50 p-2 rounded-xl shadow-lg items-center gap-4">
-          <h1 className="text-base font-bold tracking-tight text-transparent bg-clip-text bg-gradient-to-r from-blue-400 to-emerald-400 flex items-center gap-2">
-            <Cpu size={16} className="text-indigo-400" />
-            Auto-Battler IA
-          </h1>
-          <button
-            onClick={() => setShowVisualizer(true)}
-            className="flex items-center gap-1 px-2 py-1 bg-gray-800 hover:bg-gray-700 rounded-lg text-xs text-gray-300 transition-colors border border-gray-700"
-          >
-            <LineChartIcon size={14} className="text-purple-400" />
-            Ver IA
-          </button>
-        </div>
-
-        {/* Telemetry Widgets (Row on mobile, Row on desktop) */}
-        <div className="flex flex-row gap-1 sm:gap-2 w-full sm:w-auto overflow-x-auto custom-scrollbar pb-1">
-          {/* Mobile visualizer button */}
-          <button
-            onClick={() => setShowVisualizer(true)}
-            className="sm:hidden flex items-center justify-center p-2 bg-gray-800 hover:bg-gray-700 rounded-lg text-gray-300 transition-colors border border-gray-700 shrink-0"
-          >
-            <LineChartIcon size={16} className="text-purple-400" />
-          </button>
-          
-          {/* Render telemetry for up to 4 units to avoid clutter */}
-          {activeUnitsStats.slice(0, 4).map(stats => (
-            <React.Fragment key={stats.id}>
-              {renderTelemetry(stats.name, stats, !stats.id.startsWith('player'))}
-            </React.Fragment>
-          ))}
-        </div>
-      </div>
-
-      {/* Arena Container */}
-      <div className="flex-1 relative min-h-0 bg-gray-900/20">
+    <div className="relative flex w-screen h-screen bg-gray-950 overflow-hidden font-sans text-gray-100">
+      <div className="absolute inset-0 z-0">
         <Arena
           activeUnitsConfig={activeUnitsConfig}
           onLog={onLog}
           onStatsUpdate={onStatsUpdate}
+          onReward={onReward}
           onGameOver={onGameOver}
+          onWaveChange={setCurrentWave}
+          roomId={roomId}
+          isMultiplayer={isMultiplayer}
+          selectedRobotId={selectedRobotId}
+          onSelectRobot={setSelectedRobotId}
+          isSlowMotion={activeTab !== 'none'}
+          onWaveStateChange={setWaveState}
+          triggerNextWave={triggerWave}
         />
-
-        {/* AI Visualizer Overlay */}
-        {showVisualizer && activeUnitsStats.length >= 2 && (
-          <AIVisualizer 
-            data={aiHistory} 
-            onClose={() => setShowVisualizer(false)} 
-            playerName={activeUnitsStats.find(u => u.id.startsWith('player'))?.name || 'Jugador'}
-            enemyName={activeUnitsStats.find(u => u.id.startsWith('enemy'))?.name || 'Enemigo'}
-          />
-        )}
-
-        {/* Game Over Overlay */}
-        {winner && (
-          <div className="absolute inset-0 z-50 bg-black/90 backdrop-blur-md flex flex-col items-center justify-center p-4 text-center overflow-y-auto">
-            {summary && <div className="mb-8 w-full max-w-4xl"><PostBattleStats summary={summary} /></div>}
-            {!summary && (
-              <>
-                <h2 className="text-3xl sm:text-5xl font-bold mb-2 sm:mb-4 text-white tracking-tight">Simulación Terminada</h2>
-                <p className="text-lg sm:text-2xl text-gray-300 mb-8 sm:mb-10">
-                  Victoria para: <span className="text-blue-400">{winner}</span>
-                </p>
-              </>
-            )}
-            <button
-              onClick={onRestart}
-              className="px-6 py-3 sm:px-8 sm:py-4 bg-blue-600 hover:bg-blue-500 text-white font-bold rounded-xl text-base sm:text-lg transition-transform hover:scale-105 shadow-[0_0_20px_rgba(37,99,235,0.4)]"
-            >
-              Volver al Ensamblaje
-            </button>
-          </div>
-        )}
       </div>
 
-      {/* Bottom HUD - Logs */}
-      <div className="flex-none p-1 sm:p-2 z-10 bg-gray-950/80 border-t border-gray-800/50 shadow-[0_-4px_6px_-1px_rgba(0,0,0,0.1)] flex flex-col sm:flex-row gap-1 sm:gap-2 items-stretch h-24 sm:h-28">
-        
-        {/* Handler Override Button (Only for player_1) */}
-        {activeUnitsStats.find(u => u.id === 'player_1') && (activeUnitsStats.find(u => u.id === 'player_1')?.overload || 0) >= 100 && !winner && (
-          <button 
-            onClick={() => window.dispatchEvent(new Event('trigger-dash'))}
-            className="sm:w-48 bg-purple-600/80 hover:bg-purple-500 border border-purple-400/50 text-white font-bold py-1 px-2 rounded-lg shadow-[0_0_15px_rgba(168,85,247,0.5)] transition-all animate-pulse flex items-center justify-center gap-1 text-[10px] sm:text-xs uppercase tracking-widest shrink-0"
-          >
-            <Activity size={14} />
-            Override: Dash
-          </button>
-        )}
-
-        <div className="flex-1 bg-gray-900/60 border border-gray-700/50 rounded-lg p-1 sm:p-2 flex flex-col shadow-inner min-h-0">
-          <h3 className="hidden sm:block text-[9px] font-bold text-gray-500 uppercase tracking-widest mb-1 shrink-0">Log del Sistema</h3>
-          
-          <div className="flex-1 overflow-y-auto space-y-0.5 font-mono text-[8px] sm:text-[9px] pr-1 custom-scrollbar break-words min-h-0">
-            {logs.map((log) => {
-              let colorClass = 'text-gray-400';
-              if (log.type === 'combat') colorClass = 'text-red-400';
-              if (log.type === 'learning') colorClass = 'text-emerald-400 font-bold';
-
-              return (
-                <div key={log.id} className="leading-relaxed flex gap-2">
-                  <span className="text-gray-600 shrink-0">[{log.time}]</span>
-                  <span className={`${colorClass} break-words flex-1`}>{log.message}</span>
-                </div>
-              );
-            })}
-            <div ref={logsEndRef} />
-          </div>
+      {/* NAVIGATION SIDEBAR (LEFT) */}
+      <div className="absolute left-6 top-6 bottom-6 z-20 w-16 flex flex-col gap-4">
+        <div className="flex flex-col gap-2">
+            {[
+              { id: 'stats', icon: BarChart2, color: 'text-purple-400' },
+              { id: 'logs', icon: Terminal, color: 'text-emerald-400' },
+              { id: 'ai', icon: LineChartIcon, color: 'text-orange-400' },
+              { id: 'doctrines', icon: ScrollText, color: 'text-yellow-400' },
+              { id: 'bio', icon: Dna, color: 'text-pink-400' },
+              { id: 'lab', icon: Cpu, color: 'text-blue-400' }
+            ].map((item) => (
+              <button
+                key={item.id}
+                onClick={() => setActiveTab(activeTab === item.id ? 'none' : (item.id as Tab))}
+                className={`w-14 h-14 rounded-2xl flex items-center justify-center transition-all border ${
+                  activeTab === item.id ? 'bg-gray-800 border-white/20' : 'bg-gray-900/60 border-white/5'
+                }`}
+              >
+                <item.icon size={20} className={activeTab === item.id ? item.color : 'text-gray-400'} />
+              </button>
+            ))}
         </div>
       </div>
+
+      {/* CONTEXT SIDEBAR (RIGHT) */}
+      <AnimatePresence mode="wait">
+        {activeTab !== 'none' && (
+          <motion.div
+            initial={{ x: 400, opacity: 0 }}
+            animate={{ x: 0, opacity: 1 }}
+            exit={{ x: 400, opacity: 0 }}
+            className="absolute top-6 right-6 bottom-6 z-30 w-[400px] bg-gray-950/90 backdrop-blur-2xl border border-white/10 rounded-3xl p-6 flex flex-col overflow-hidden"
+          >
+            <div className="flex items-center justify-between mb-6 border-b border-white/5 pb-4">
+               <h2 className="text-sm font-bold uppercase text-white">{activeTab}</h2>
+               <button onClick={() => setActiveTab('none')} className="p-2 text-gray-500 hover:text-white"><X size={16} /></button>
+            </div>
+            
+            <div className="flex-1 overflow-y-auto">
+              {activeTab === 'lab' && selectedRobot && (
+                <div className="h-full">
+                  <div className="mb-4 flex gap-2 overflow-x-auto pb-2 px-2">
+                    {activeUnitsConfig.filter(c => c.id !== 'enemy_template').map(config => (
+                      <button 
+                         key={config.id}
+                         onClick={() => setSelectedRobotId(config.id)}
+                         className={`px-4 py-2 rounded-xl text-[10px] font-black tracking-widest uppercase whitespace-nowrap transition-all border ${selectedRobot.id === config.id ? 'bg-blue-600 border-blue-400 text-white shadow-[0_0_15px_rgba(59,130,246,0.3)]' : 'bg-gray-900 border-white/5 text-gray-500 hover:text-gray-300'}`}
+                      >
+                         {config.name}
+                      </button>
+                    ))}
+                  </div>
+                  <Workshop 
+                    baseConfig={selectedRobot} 
+                    liveInstance={activeUnitsStats.find(u => u.id === selectedRobot.id)}
+                    dataShards={dataShards}
+                    prestige={prestige}
+                    isRespawning={activeUnitsStats.find(u => u.id === selectedRobot.id)?.state === 'RESPAWNING'}
+                    onSave={(newConfig, cost) => {
+                      onSaveConfig(newConfig, cost);
+                      onLog(`[LAB] Mejoras aplicadas a ${selectedRobot.name}`, 'info');
+                    }}
+                    onCancel={() => {}}
+                  />
+                </div>
+              )}
+              {activeTab === 'doctrines' && (
+                <div className="space-y-6">
+                  <div className="p-4 bg-yellow-500/10 border border-yellow-500/20 rounded-2xl mb-6">
+                    <p className="text-[10px] text-yellow-200/70 font-mono leading-relaxed">
+                      <span className="text-yellow-400 font-bold">ARQUEOLOGÍA TÁCTICA:</span> El archivo persiste entre eras. Has preservado {TacticalScribe.getDiscoveredCombos().filter(c => c.isCanonized).length} doctrinas para la posteridad.
+                    </p>
+                  </div>
+                  
+                  <div className="space-y-6">
+                    {TacticalScribe.getDiscoveredCombos().length === 0 ? (
+                      <div className="text-center py-10 opacity-30">
+                        <Terminal size={48} className="mx-auto mb-4" />
+                        <p className="text-xs uppercase tracking-widest">Esperando anomalías tácticas...</p>
+                      </div>
+                    ) : (
+                      TacticalScribe.getDiscoveredCombos()
+                        .sort((a, b) => b.discoveredAt - a.discoveredAt)
+                        .map(combo => (
+                        <div 
+                          key={combo.id} 
+                          className={`p-4 bg-gray-900/60 border rounded-2xl group transition-all ${
+                            combo.outcome === 'CATASTROPHE' 
+                              ? 'border-red-900/30 hover:border-red-500/30' 
+                              : 'border-white/5 hover:border-yellow-500/30'
+                          }`}
+                        >
+                          <div className="flex justify-between items-start mb-3">
+                            <div>
+                              <div className="flex items-center gap-2">
+                                <h3 className={`text-sm font-bold uppercase tracking-tight ${combo.outcome === 'CATASTROPHE' ? 'text-red-400' : 'text-yellow-400'}`}>
+                                  {combo.name}
+                                </h3>
+                                {combo.outcome === 'CATASTROPHE' && (
+                                  <span className="px-1.5 py-0.5 bg-red-500/20 text-red-500 text-[6px] font-black rounded uppercase">Evento Fallido</span>
+                                )}
+                              </div>
+                            </div>
+                            <div className="text-right">
+                              <div className="text-[10px] font-mono text-white">{Math.floor(combo.spectacleScore)}</div>
+                              <div className="text-[7px] text-gray-500 uppercase font-bold">Espectáculo</div>
+                            </div>
+                          </div>
+                          
+                          <button 
+                            onClick={() => {
+                              TacticalScribe.canonize(combo.id);
+                              onLog(`[ARCHIVO] Doctrina "${combo.name}" ${combo.isCanonized ? 'Preservada' : 'Desarchivada'}.`, 'info');
+                            }}
+                            className={`w-full py-2 rounded-xl text-[9px] font-black uppercase tracking-widest transition-all border ${
+                              combo.isCanonized 
+                                ? 'bg-yellow-500 border-yellow-400 text-black shadow-[0_0_15px_rgba(251,191,36,0.4)]' 
+                                : 'bg-gray-800 border-white/10 text-gray-400'
+                            }`}
+                          >
+                            {combo.isCanonized ? '✓ Preservado' : 'Preservar'}
+                          </button>
+                        </div>
+                      ))
+                    )}
+                  </div>
+                </div>
+              )}
+              {activeTab === 'bio' && (
+                <div className="space-y-6">
+                  <div className="p-4 bg-pink-500/10 border border-pink-500/20 rounded-2xl">
+                    <p className="text-[10px] text-pink-200/70 font-mono leading-relaxed">
+                      <span className="text-pink-400 font-bold">ONTOLOGÍA SINTÉTICA:</span> Los robots no son herramientas, son organismos. Los órganos y fusions definen su rol evolutivo.
+                    </p>
+                  </div>
+
+                  <div className="space-y-4">
+                    {activeUnitsStats.filter(u => u.team === 'player').map(robot => (
+                      <div key={robot.id} className="p-4 bg-gray-900/60 border border-white/5 rounded-2xl">
+                        <div className="flex justify-between items-center mb-3">
+                          <h3 className="font-bold uppercase text-white text-xs">{robot.name}</h3>
+                          <span className={`px-2 py-0.5 rounded-full text-[7px] font-black uppercase ${robot.mergedFrom ? 'bg-purple-500 text-white' : 'bg-gray-800 text-gray-500'}`}>
+                            {robot.mergedFrom ? 'Singularidad Fusa' : 'Organismo Base'}
+                          </span>
+                        </div>
+                        <h4 className="text-[7px] text-gray-500 uppercase font-black">Órganos</h4>
+                        <div className="grid grid-cols-2 gap-2 mt-2">
+                            {robot.organs?.length > 0 ? robot.organs.map(organ => (
+                              <div key={organ.id} className="p-2 bg-black/40 border border-white/5 rounded-xl">
+                                <div className="text-[9px] font-bold text-pink-400 uppercase">{organ.name}</div>
+                              </div>
+                            )) : <div className="col-span-2 text-center text-[8px] text-gray-600"> Sin órganos detectados </div>}
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+            </div>
+          </motion.div>
+        )}
+      </AnimatePresence>
     </div>
   );
 }

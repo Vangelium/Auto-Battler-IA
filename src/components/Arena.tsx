@@ -1,36 +1,17 @@
+import { GlobalRNG } from "../shared/deterministicRNG";
 import React, { useState, useEffect, useRef } from 'react';
-import { RobotConfig, RobotState, Projectile, Obstacle, Debris, TrapZone, AIContext, LogicChain, Particle, ComboDefinition, InteractiveElement } from '../types';
+import { RobotConfig, RobotState, Projectile, Obstacle, Debris, TrapZone, AIContext, LogicChain, Particle, ComboDefinition, ArenaSnapshot, EnemyInstance, SocialBond } from '../types';
 import { AIBrain } from '../utils/AIBrain';
 import { ComboExecutor } from '../ai/ComboExecutor';
+import { NaturalScience } from '../ai/NaturalScience';
+import { TacticalScribe } from '../ai/TacticalScribe';
+import { connectToRoom, sendOverrideDash, getSocket } from '../lib/socket';
 import { ComboSynthesizer } from '../ai/ComboSynthesizer';
-import { AdaptiveDecider } from '../ai/AdaptiveDecider';
-import { BattleLogger } from '../utils/BattleLogger';
-import { renderDashTrail, renderOverheat, renderShieldDome, renderTankRecoil, renderPlasmaNova } from '../utils/VisualEffects';
-import { PARTS_DB } from '../data/partsData';
-import { VISUAL_BIOMES } from '../constants';
-import { generarMapaTactico } from '../utils/LevelGenerator';
-import { saveAs } from 'file-saver'; // Fuerza nombre correcto en todos los navegadores
-
-
-interface VisualDecoration {
-  x: number;
-  y: number;
-  type: string;
-  rotation: number;
-  size: number;
-  opacity: number;
-  points?: { x: number, y: number }[]; // For organic rocks
-}
-
-interface AmbientParticle {
-  x: number;
-  y: number;
-  vx: number;
-  vy: number;
-  life: number;
-  size: number;
-  opacity: number;
-}
+import { getBiomeForWave } from '../constants';
+import { WaveManager } from '../game/WaveManager';
+import { handleRobotDeath, updateRespawn, findSafeSpawnLocation, notifyRelationalTrauma, processCognitiveRecovery } from '../game/RobotLifecycle';
+import { getEffectiveDamage, getEffectiveSpeed, getEffectiveHealthMax } from '../utils/robotStats';
+import { AudioEcology } from '../utils/AudioEcology';
 
 function lineIntersectsLine(
   x1: number, y1: number, x2: number, y2: number,
@@ -58,13 +39,29 @@ function lineIntersectsRect(
   return left || right || top || bottom;
 }
 
+function lineIntersectsPolygon(x1: number, y1: number, x2: number, y2: number, vertices: {x:number, y:number}[]): boolean {
+  for (let i = 0; i < vertices.length; i++) {
+    const next = (i + 1) % vertices.length;
+    if (lineIntersectsLine(x1, y1, x2, y2, vertices[i].x, vertices[i].y, vertices[next].x, vertices[next].y)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 function checkLineOfSight(
   x1: number, y1: number, x2: number, y2: number,
   obstacles: Obstacle[]
 ): { isBlocked: boolean, obstacleHit: Obstacle | null } {
   for (const obs of obstacles) {
-    if (lineIntersectsRect(x1, y1, x2, y2, obs.x, obs.y, obs.width, obs.height)) {
-      return { isBlocked: true, obstacleHit: obs };
+    if (obs.shape === 'triangle' && obs.vertices) {
+      if (lineIntersectsPolygon(x1, y1, x2, y2, obs.vertices)) {
+        return { isBlocked: true, obstacleHit: obs };
+      }
+    } else {
+      if (lineIntersectsRect(x1, y1, x2, y2, obs.x, obs.y, obs.width, obs.height)) {
+        return { isBlocked: true, obstacleHit: obs };
+      }
     }
   }
   return { isBlocked: false, obstacleHit: null };
@@ -74,10 +71,19 @@ interface ArenaProps {
   activeUnitsConfig: RobotConfig[];
   onLog: (msg: string, type: 'info' | 'combat' | 'learning') => void;
   onStatsUpdate: (units: RobotState[]) => void;
-  onGameOver: (summary: import('../types').BattleSummary) => void;
+  onReward: (amount: number) => void;
+  onWaveChange?: (wave: number) => void;
+  onGameOver: (winner: string, winningTeam: string) => void;
+  roomId?: string | null;
+  isMultiplayer?: boolean;
+  selectedRobotId: string | null;
+  onSelectRobot: (id: string | null) => void;
+  isSlowMotion?: boolean;
+  onWaveStateChange?: (state: 'downtime' | 'active', wave?: number) => void;
+  triggerNextWave?: number;
 }
 
-export default function Arena({ activeUnitsConfig, onLog, onStatsUpdate, onGameOver }: ArenaProps) {
+const Arena = React.memo(function Arena({ activeUnitsConfig, onLog, onStatsUpdate, onReward, onWaveChange, onGameOver, roomId, isMultiplayer, selectedRobotId, onSelectRobot, isSlowMotion, onWaveStateChange, triggerNextWave }: ArenaProps) {
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const requestRef = useRef<number>();
   const lastUpdateRef = useRef<number>(0);
@@ -86,66 +92,296 @@ export default function Arena({ activeUnitsConfig, onLog, onStatsUpdate, onGameO
   // Game state refs to avoid re-renders
   const activeUnitsRef = useRef<RobotState[]>([]);
   const brainsRef = useRef<Map<string, AIBrain>>(new Map());
-  const decidersRef = useRef<Map<string, AdaptiveDecider>>(new Map());
-  const matchIdRef = useRef(`match_${Date.now()}`);
-  const loggerRef = useRef<BattleLogger>(new BattleLogger(matchIdRef.current));
-  const diagnosticCacheRef = useRef<Map<string, string[]>>(new Map());
-  const diagnoseThrottleRef = useRef<number>(0);
 
   const projectilesRef = useRef<Projectile[]>([]);
   const obstaclesRef = useRef<Obstacle[]>([]);
   const debrisRef = useRef<Debris[]>([]);
   const trapsRef = useRef<TrapZone[]>([]);
+  const particlesRef = useRef<Particle[]>([]);
+  const floatingTextsRef = useRef<{ x: number, y: number, text: string, color: string, life: number, maxLife: number }[]>([]);
+  const snapshotsBufferRef = useRef<ArenaSnapshot[]>([]);
   const isGameOverRef = useRef(false);
 
-  const [mapRadius, setMapRadius] = useState<number>(0);
-  const [isAutonomousMode, setIsAutonomousMode] = useState(false);
-  const [selectedUnitForMemory, setSelectedUnitForMemory] = useState<string | null>(null);
+  const mapRadiusRef = useRef<number>(0);
+  const birthQueueRef = useRef<RobotState[]>([]);
+  const removalQueueRef = useRef<string[]>([]);
+  const [wave, setWave] = useState(1);
+  const [biome, setBiome] = useState(getBiomeForWave(1));
+  const [showIAOverlay, setShowIAOverlay] = useState(false);
+  const [isAutonomousMode, setIsAutonomousMode] = useState(true);
+  const [isAudioMuted, setIsAudioMuted] = useState(false);
+  const waveManagerRef = useRef(new WaveManager());
   
-  // Biome and Visual Assets (Persistent for session)
-  const biomeRef = useRef(Object.values(VISUAL_BIOMES)[Math.floor(Math.random() * Object.values(VISUAL_BIOMES).length)]);
-  /** Semilla del mapa de la sesión actual */
-  const mapSeedRef = useRef(Math.floor(Math.random() * 999999));
-  const decorationsRef = useRef<VisualDecoration[]>([]);
-  const ambientParticlesRef = useRef<AmbientParticle[]>([]);
-  const rainAngleRef = useRef(-20 - Math.random() * 15); // Ángulo de lluvia persistente
-  const gridOffsetRef = useRef({ x: 0, y: 0 });
+  const onLogRef = useRef(onLog);
+  const onStatsUpdateRef = useRef(onStatsUpdate);
+  const onRewardRef = useRef(onReward);
+  const onWaveChangeRef = useRef(onWaveChange);
+  const onGameOverRef = useRef(onGameOver);
+  const onWaveStateChangeRef = useRef(onWaveStateChange);
+  const triggerNextWaveRef = useRef(triggerNextWave);
+
+  const activeUnitsConfigRef = useRef(activeUnitsConfig);
+  const isAutonomousModeRef = useRef(isAutonomousMode);
+  const biomeRef = useRef(biome);
+  const backgroundObjectsRef = useRef<{ asteroids: {x:number, y:number, r:number}[], particles: {x:number, y:number}[] }>({ asteroids: [], particles: [] });
+
+  useEffect(() => {
+    activeUnitsConfigRef.current = activeUnitsConfig;
+  }, [activeUnitsConfig]);
+
+  useEffect(() => {
+    isAutonomousModeRef.current = isAutonomousMode;
+  }, [isAutonomousMode]);
+
+  useEffect(() => {
+    biomeRef.current = biome;
+  }, [biome]);
+
+  useEffect(() => { onLogRef.current = onLog; }, [onLog]);
+  useEffect(() => { onStatsUpdateRef.current = onStatsUpdate; }, [onStatsUpdate]);
+  useEffect(() => { onRewardRef.current = onReward; }, [onReward]);
+  useEffect(() => { onWaveChangeRef.current = onWaveChange; }, [onWaveChange]);
+  useEffect(() => { onGameOverRef.current = onGameOver; }, [onGameOver]);
+  useEffect(() => { onWaveStateChangeRef.current = onWaveStateChange; }, [onWaveStateChange]);
+
+  useEffect(() => {
+    if (triggerNextWave && triggerNextWave !== triggerNextWaveRef.current) {
+      triggerNextWaveRef.current = triggerNextWave;
+      waveManagerRef.current.startWave(triggerNextWave);
+    }
+  }, [triggerNextWave]);
+
+  useEffect(() => {
+    const wm = waveManagerRef.current;
+    
+    wm.onEnemySpawn = (enemy) => {
+      // Determinar tipos visuales basados en la clase del enemigo
+      const isTank = enemy.type === 'tank';
+      const isAgile = enemy.type === 'agile';
+      
+      const casteNames: Record<string, string> = {
+        'tank': 'GRIEVOUS GUARD',
+        'agile': 'SWIFT HARVESTER',
+        'standard': 'DRONE SCAVENGER',
+        'stalker': 'NIGHT HUNTER',
+        'queen': 'GENESIS MOTHER'
+      };
+
+      const newEnemy: RobotState = {
+          id: enemy.id,
+          classId: enemy.type,
+          name: enemy.isBoss ? (casteNames[enemy.type] || `APEX ${enemy.type.toUpperCase()}`) : (casteNames[enemy.type]?.toLowerCase() || `Drone ${enemy.type}`),
+          health: enemy.hp,
+          currentHealth: enemy.hp,
+          speed: enemy.speed,
+          damage: 5 * (enemy.isBoss ? 4 : 1),
+          cooldown: isAgile ? 30 : isTank ? 90 : 60,
+          color: enemy.isBoss ? '#f43f5e' : (isTank ? '#3b82f6' : isAgile ? '#10b981' : '#f59e0b'),
+          aggressiveness: isAgile ? 0.9 : 0.5,
+          evasion: isAgile ? 0.7 : 0.2,
+          radius: 6 + (enemy.isBoss ? 12 : (isTank ? 3 : 0)),
+          team: 'enemy',
+          x: enemy.position.x,
+          y: enemy.position.y,
+          angle: Math.PI,
+          state: 'ACTIVE',
+          currentCooldown: 0,
+          isBoss: enemy.isBoss,
+          chassisType: isTank ? 'heavy' : isAgile ? 'light' : 'standard',
+          weaponType: isTank ? 'gauss' : isAgile ? 'plasma' : 'blaster',
+          locomotionType: isTank ? 'tracks' : isAgile ? 'thrusters' : 'bipedal',
+          organs: [],
+          energy: 100,
+          maxEnergy: 100,
+          resonanceLevel: 1,
+          resonanceScore: 0,
+          morale: 1.0,
+          trauma: 0,
+          tacticalEntropy: 0,
+          resonantCohesion: 1.0,
+          dominantDoctrine: 'Standard Hostile',
+          hiveCompatibility: 1.0,
+          socialMemory: {},
+          recentActions: [],
+          currentActionWindow: 0,
+          lastKillsInWindow: 0,
+          lastDamageDealtInWindow: 0,
+          lastDamageTakenInWindow: 0,
+          lastKnockbackDealtInWindow: 0,
+          behaviors: []
+      };
+      activeUnitsRef.current.push(newEnemy);
+    };
+
+    wm.onWaveStart = (waveNum) => {
+      const currentBiome = getBiomeForWave(waveNum);
+      setWave(waveNum);
+      setBiome(currentBiome);
+      onLogRef.current(`¡Nueva Oleada ${waveNum} iniciada en ${currentBiome.name}!`, 'info');
+      
+      // Regenerar entorno solo al inicio de la oleada
+      const canvas = canvasRef.current;
+      if (canvas) {
+        generateEnvironment(canvas.width, canvas.height);
+      }
+
+      // Limpiar enemigos residuales y resetear jugadores
+      activeUnitsRef.current = activeUnitsRef.current.filter(u => u.team === 'player');
+      activeUnitsRef.current.forEach(u => {
+        u.currentHealth = u.health;
+        u.state = 'ACTIVE';
+        u.respawnTimer = 0;
+      });
+    };
+
+    wm.onWaveFail = (waveNum) => {
+      onLogRef.current(`[CRÍTICO] Unidades destruidas. Reintentando Oleada ${waveNum}...`, 'combat');
+    };
+
+    wm.onWaveStateChange = (state, wave) => {
+      if (onWaveStateChangeRef.current) {
+        onWaveStateChangeRef.current(state, wave);
+      }
+    };
+
+    wm.onWaveComplete = (waveNum, reward) => {
+      if (onWaveChangeRef.current) onWaveChangeRef.current(waveNum);
+      onRewardRef.current(reward);
+      onLogRef.current(`[SISTEMA] Secuencia de Recuperación Cognitiva Iniciada.`, 'info');
+      
+      const textAdder = (x: number, y: number, text: string, color: string) => {
+        floatingTextsRef.current.push({ x, y, text, color, life: 1, maxLife: 100 });
+      };
+
+      processCognitiveRecovery(activeUnitsRef.current, onLogRef.current, textAdder);
+    };
+
+    wm.getRobots = () => activeUnitsRef.current.filter(u => u.team !== 'enemy');
+    wm.getEnemyCount = () => activeUnitsRef.current.filter(u => u.team === 'enemy').length;
+    wm.setEnemiesState = (state) => {
+        if (state === 'PATROL') {
+            activeUnitsRef.current.filter(u => u.team === 'enemy').forEach(e => e.currentTargetId = undefined);
+        }
+    };
+  }, []); // Sin dependencias para que solo se ejecute una vez
+
+  useEffect(() => {
+    // Start first wave
+    waveManagerRef.current.startWave(1);
+  }, []);
+  const [selectedUnitForMemory, setSelectedUnitForMemory] = useState<string | null>(null);
   const startTimeRef = useRef<number>(Date.now());
-  /** Waypoints de navegación generados para el mapa actual */
-  const waypointsRef = useRef<{ x: number; y: number }[]>([]);
-  /** Elementos interactivos del bioma (Vapor, Dunas) */
-  const interactiveElementsRef = useRef<InteractiveElement[]>([]);
-  /** Offscreen canvas para el fondo estático (suelo, grid, decoraciones) */
-  const offscreenBgRef = useRef<HTMLCanvasElement | null>(null);
-  /** Flag: ¿el fondo estático ya fue dibujado en el offscreen canvas? */
-  const bgReadyRef = useRef(false);
 
-  // ─── Efectos de Game Juice ─────────────────────────────────────────────
-  /** Chispas de rebote de proyectil: { x, y, life, maxLife } */
-  const bounceSparkRef = useRef<{ x: number; y: number; life: number; maxLife: number } | null>(null);
-  /** Línea de trayectoria post-rebote: { x1,y1,x2,y2,life,maxLife } */
-  const bounceTrailRef = useRef<{ x1: number; y1: number; x2: number; y2: number; life: number; maxLife: number } | null>(null);
-  /** Timestamp del último flash de borde de la zona (throttle a 0.5s) */
-  const zoneBorderFlashRef = useRef(0);
-  /** ¿Algún robot está fuera de zona este frame? */
-  const anyOutsideZoneRef = useRef(false);
+  // Dynamic Environment based on screen size and orientation
+  const generateEnvironment = (w: number, h: number) => {
+    const isPortrait = h > w;
+    const s = Math.min(1, Math.min(w, h) / 600); // Scale factor
 
-  // ─── Grabación de Partida (MediaRecorder API) ─────────────────────────
-  /** Grabador de canvas → video WebM */
-  const mediaRecorderRef = useRef<MediaRecorder | null>(null);
-  /** Chunks de datos de video acumulados durante la partida */
-  const videoChunksRef = useRef<Blob[]>([]);
-  /** Flag para evitar doble descarga (game over + cleanup del useEffect) */
-  const yaGuardadoRef = useRef(false);
+    let newObstacles: Obstacle[] = [];
+    let newTraps: TrapZone[] = [];
 
+    if (isPortrait) {
+      newObstacles = [
+        { id: 'obs1', x: w / 2 - 120 * s, y: h / 2 - 160 * s, width: 240 * s, height: 40 * s, type: 'titanium' },
+        { id: 'obs2', x: w / 2 - 120 * s, y: h / 2 + 120 * s, width: 240 * s, height: 40 * s, type: 'silicon', hp: 50, maxHp: 50 },
+      ];
+      newTraps = [
+        { id: 'trap1', x: w / 2, y: h / 2, radius: 60 * s }
+      ];
+    } else {
+      const layouts = [
+        // Layout A: Central Wall (Flanking)
+        (w: number, h: number, s: number) => {
+          newObstacles = [
+            { id: 'obs1', x: w / 2 - 40 * s, y: h / 2 - 200 * s, width: 80 * s, height: 150 * s, type: 'titanium' },
+            { id: 'obs2', x: w / 2 - 40 * s, y: h / 2 + 50 * s, width: 80 * s, height: 150 * s, type: 'silicon', hp: 50, maxHp: 50 }
+          ];
+          newTraps = [
+            { id: 'trap1', x: w / 2 - 150 * s, y: h / 2, radius: 50 * s },
+            { id: 'trap2', x: w / 2 + 150 * s, y: h / 2, radius: 50 * s }
+          ];
+        },
+        // Layout B: Four Pillars (CQC & Evasion)
+        (w: number, h: number, s: number) => {
+          newObstacles = [
+            { id: 'obs1', x: w * 0.25, y: h * 0.25, width: 80 * s, height: 80 * s, type: 'titanium' },
+            { id: 'obs2', x: w * 0.75 - 80 * s, y: h * 0.25, width: 80 * s, height: 80 * s, type: 'silicon', hp: 50, maxHp: 50 },
+            { id: 'obs3', x: w * 0.25, y: h * 0.75 - 80 * s, width: 80 * s, height: 80 * s, type: 'silicon', hp: 50, maxHp: 50 },
+            { id: 'obs4', x: w * 0.75 - 80 * s, y: h * 0.75 - 80 * s, width: 80 * s, height: 80 * s, type: 'titanium' },
+          ];
+          newTraps = [
+            { id: 'trap1', x: w / 2, y: h / 2, radius: 70 * s }
+          ];
+        },
+        // Layout C: Narrow Corridor (Sniper)
+        (w: number, h: number, s: number) => {
+          newObstacles = [
+            { id: 'obs1', x: 0, y: h / 2 - 100 * s, width: w / 2 - 100 * s, height: 200 * s, type: 'titanium' },
+            { id: 'obs2', x: w / 2 + 100 * s, y: h / 2 - 100 * s, width: w / 2 - 100 * s, height: 200 * s, type: 'titanium' },
+            { id: 'obs3', x: w / 2 - 40 * s, y: h / 2 - 40 * s, width: 80 * s, height: 80 * s, type: 'silicon', hp: 80, maxHp: 80 },
+          ];
+          newTraps = [
+            { id: 'trap1', x: w / 2, y: h / 2 - 150 * s, radius: 40 * s },
+            { id: 'trap2', x: w / 2, y: h / 2 + 150 * s, radius: 40 * s }
+          ];
+        },
+        // Layout D: Standard Asymmetric
+        (w: number, h: number, s: number) => {
+          newObstacles = [
+            { id: 'obs1', x: w / 2 - 150 * s, y: h / 2 - 200 * s, width: 300 * s, height: 60 * s, type: 'titanium' },
+            { id: 'obs2', x: w / 2 - 150 * s, y: h / 2 + 140 * s, width: 300 * s, height: 60 * s, type: 'silicon', hp: 60, maxHp: 60 },
+            { id: 'obs3', x: w / 2 - 350 * s, y: h / 2 - 80 * s, width: 60 * s, height: 160 * s, type: 'silicon', hp: 40, maxHp: 40 },
+            { id: 'obs4', x: w / 2 + 290 * s, y: h / 2 - 80 * s, width: 60 * s, height: 160 * s, type: 'titanium' },
+          ];
+          newTraps = [
+            { id: 'trap1', x: w / 2 - 200 * s, y: h / 2 + 50 * s, radius: 45 * s },
+            { id: 'trap2', x: w / 2 + 200 * s, y: h / 2 - 50 * s, radius: 45 * s }
+          ];
+        }
+      ];
 
+      const randomLayout = layouts[Math.floor(GlobalRNG.random() * layouts.length)];
+      randomLayout(w, h, s);
+    }
+    
+    newObstacles = newObstacles.map(obs => {
+      const cx = obs.x + obs.width / 2;
+      const cy = obs.y + obs.height / 2;
+      let vertices;
+      if (cx < w / 2 && cy < h / 2) {
+        vertices = [{ x: obs.x, y: obs.y }, { x: obs.x + obs.width, y: obs.y }, { x: obs.x, y: obs.y + obs.height }];
+      } else if (cx >= w / 2 && cy < h / 2) {
+        vertices = [{ x: obs.x, y: obs.y }, { x: obs.x + obs.width, y: obs.y }, { x: obs.x + obs.width, y: obs.y + obs.height }];
+      } else if (cx < w / 2 && cy >= h / 2) {
+        vertices = [{ x: obs.x, y: obs.y + obs.height }, { x: obs.x + obs.width, y: obs.y + obs.height }, { x: obs.x, y: obs.y }];
+      } else {
+        vertices = [{ x: obs.x + obs.width, y: obs.y + obs.height }, { x: obs.x, y: obs.y + obs.height }, { x: obs.x + obs.width, y: obs.y }];
+      }
+      return { ...obs, shape: 'triangle' as const, vertices, isDestructible: obs.type === 'silicon' };
+    });
+    
+    obstaclesRef.current = newObstacles;
+    trapsRef.current = newTraps;
+    debrisRef.current = [];
 
-
-
-
-
-
-
+    // Pre-generar fondo estático para evitar parpadeos y ahorrar CPU
+    const asteroids = [];
+    for (let i = 0; i < 20; i++) {
+      asteroids.push({
+        x: GlobalRNG.random() * w,
+        y: GlobalRNG.random() * h,
+        r: GlobalRNG.random() * 20 + 10
+      });
+    }
+    const bgParticles = [];
+    for (let i = 0; i < 30; i++) {
+      bgParticles.push({
+        x: GlobalRNG.random() * w,
+        y: GlobalRNG.random() * h
+      });
+    }
+    backgroundObjectsRef.current = { asteroids, particles: bgParticles };
+  };
 
   useEffect(() => {
     const canvas = canvasRef.current;
@@ -154,42 +390,12 @@ export default function Arena({ activeUnitsConfig, onLog, onStatsUpdate, onGameO
     if (!ctx) return;
 
     // Initial map radius
-    setMapRadius(Math.min(canvas.width, canvas.height) / 2);
-
-    // Generate procedural decorations (Ground Clutter) once
-    if (decorationsRef.current.length === 0) {
-      const biome = biomeRef.current;
-      const decos: VisualDecoration[] = [];
-      const count = 40 + Math.floor(Math.random() * 20); // Clamped total clutter
-      
-      for (let i = 0; i < count; i++) {
-        const type = biome.decorations[Math.floor(Math.random() * biome.decorations.length)];
-        const deco: VisualDecoration = {
-          x: Math.random() * canvas.width,
-          y: Math.random() * canvas.height,
-          type,
-          rotation: Math.random() * Math.PI * 2,
-          size: 5 + Math.random() * 20,
-          opacity: 0.15 + Math.random() * 0.25,
-        };
-
-        // Special handling for organic shapes (rocks/cracks)
-        if (type === 'rock' || type === 'crack') {
-          const pointsCount = 4 + Math.floor(Math.random() * 4);
-          deco.points = [];
-          for (let p = 0; p < pointsCount; p++) {
-            const angle = (p / pointsCount) * Math.PI * 2;
-            const dist = deco.size * (0.6 + Math.random() * 0.4);
-            deco.points.push({ x: Math.cos(angle) * dist, y: Math.sin(angle) * dist });
-          }
-        }
-        decos.push(deco);
-      }
-      decorationsRef.current = decos;
-    }
+    mapRadiusRef.current = Math.min(canvas.width, canvas.height) / 2;
 
     // Handle Resize
     const resizeCanvas = () => {
+      const canvas = canvasRef.current;
+      if (!canvas) return;
       const parent = canvas.parentElement;
       if (parent) {
         canvas.width = parent.clientWidth;
@@ -198,139 +404,82 @@ export default function Arena({ activeUnitsConfig, onLog, onStatsUpdate, onGameO
         canvas.width = window.innerWidth;
         canvas.height = window.innerHeight;
       }
-      setMapRadius(Math.min(canvas.width, canvas.height) / 2);
-      generateEnvironment(canvas.width, canvas.height);
+      mapRadiusRef.current = Math.min(canvas.width, canvas.height) / 2;
+      waveManagerRef.current.setDimensions(canvas.width, canvas.height);
     };
-
-    // Generación Táctica Procedural basada en el bioma y semilla de la sesión
-    const generateEnvironment = (w: number, h: number) => {
-      const biome = biomeRef.current;
-      const seed = mapSeedRef.current;
-
-      // Generar el mapa táctico completo
-      const mapaGenerado = generarMapaTactico(seed, biome, w, h);
-
-      // Aplicar la propiedad isDestructible a todos los obstáculos según su tipo
-      const obstaculosFinales = mapaGenerado.obstacles.map(obs => ({
-        ...obs,
-        isDestructible: obs.type === 'silicon',
-      }));
-
-      obstaclesRef.current = obstaculosFinales;
-      trapsRef.current = []; // Las trampas son reemplazadas por elementos interactivos
-      debrisRef.current = [];
-
-      // Guardar waypoints y elementos interactivos en sus refs
-      waypointsRef.current = mapaGenerado.waypoints;
-      interactiveElementsRef.current = mapaGenerado.interactiveElements;
-
-      // Invalidar el offscreen canvas para que se redibuje con el nuevo mapa
-      bgReadyRef.current = false;
-
-    };
-
-
 
     window.addEventListener('resize', resizeCanvas);
     resizeCanvas();
+    
+    // Generar entorno inicial
+    generateEnvironment(canvas.width, canvas.height);
 
-    // ─── Iniciar grabación de la partida ───────────────────────────────
-    videoChunksRef.current = [];
-    yaGuardadoRef.current = false; // Reset: nueva partida, nueva grabación
-    try {
-      const stream = canvas.captureStream(30);
+    // Sincronizar unidades activas - Prioridad: Cargar Jugadores primero
+    const setupInitialRobots = () => {
+      const radius = Math.min(canvas.width, canvas.height) / 2 * 0.8;
+      const cx = canvas.width / 2;
+      const cy = canvas.height / 2;
+      const currentConfigs = activeUnitsConfigRef.current;
 
-      // Elige el mejor codec disponible en el navegador
-      const mimeType = MediaRecorder.isTypeSupported('video/webm;codecs=vp9')
-        ? 'video/webm;codecs=vp9'
-        : MediaRecorder.isTypeSupported('video/webm;codecs=vp8')
-        ? 'video/webm;codecs=vp8'
-        : 'video/webm';
+      const players: RobotState[] = (currentConfigs || []).map((config, index) => {
+        if (!brainsRef.current.has(config.classId)) {
+          brainsRef.current.set(config.classId, new AIBrain(config.classId));
+        }
+        
+        // Mantener estado si ya existe para evitar parpadeos o teletransporte
+        const existing = activeUnitsRef.current.find(u => u.id === config.id);
+        if (existing) return existing;
 
-      const recorder = new MediaRecorder(stream, {
-        mimeType,
-        videoBitsPerSecond: 2_500_000
+        const angle = (index / (currentConfigs?.length || 1)) * Math.PI * 2;
+        return {
+          ...config,
+          team: 'player',
+          logicChains: config.logicChains || [],
+          x: cx + Math.cos(angle) * radius,
+          y: cy + Math.sin(angle) * radius,
+          angle: angle + Math.PI,
+          currentHealth: config.health,
+          currentCooldown: 0,
+          state: 'ACTIVE',
+          respawnTimer: 0,
+          frustration: 0,
+          configVersion: config.configVersion || 0,
+          flankDirection: GlobalRNG.random() > 0.5 ? 1 : -1,
+          overload: 0,
+          isDashing: false,
+          dashTimer: 0,
+          learningPenaltyTimer: 0,
+          combos: ComboSynthesizer.loadRegistry(config.classId, config),
+          organs: [],
+          energy: 100,
+          maxEnergy: 100,
+          resonanceLevel: 1,
+          recentActions: [],
+          currentActionWindow: 0,
+          lastKillsInWindow: 0,
+          lastDamageDealtInWindow: 0,
+          lastDamageTakenInWindow: 0,
+          lastKnockbackDealtInWindow: 0,
+          morale: config.morale ?? 1.0,
+          trauma: config.trauma ?? 0,
+          tacticalEntropy: 0,
+          resonantCohesion: 1.0,
+          socialMemory: {},
+          hiveCompatibility: 1.0,
+          behaviors: config.behaviors ?? [],
+          cognitiveSignature: config.cognitiveSignature,
+          aggressiveness: config.aggressiveness ?? 0.5,
+          evasion: config.evasion ?? 0.5,
+        };
       });
 
-      recorder.ondataavailable = (e) => {
-        if (e.data && e.data.size > 0) {
-          videoChunksRef.current.push(e.data);
-        }
-      };
+      // Conservar enemigos ya existentes
+      const currentEnemies = activeUnitsRef.current.filter(u => u.team === 'enemy');
+      activeUnitsRef.current = [...players, ...currentEnemies];
+    };
 
-      recorder.onstop = () => {
-        // Guardar solo UNA vez (evita doble disparo: game over + cleanup)
-        if (yaGuardadoRef.current) return;
-        if (videoChunksRef.current.length === 0) return;
-
-        yaGuardadoRef.current = true;
-
-        const blob = new Blob(videoChunksRef.current, { type: 'video/webm' });
-        if (blob.size < 1000) return; // Descartar archivo corrupto/vacío
-
-        const timestamp = new Date()
-          .toISOString()
-          .slice(0, 19)
-          .replace('T', '_')
-          .replace(/:/g, '-');
-        const nombreArchivo = `batalla_${timestamp}.webm`;
-
-        // saveAs (file-saver) es la única forma garantizada de forzar el nombre
-        // correcto en Chrome, Edge y Firefox sin importar la política de blob URLs
-        saveAs(blob, nombreArchivo);
-        console.debug(`[REPLAY] ✅ Video guardado: ${nombreArchivo} (${(blob.size / 1_048_576).toFixed(1)} MB)`);
-      };
-
-
-      recorder.start(1000); // Chunk cada 1s — más estable que 500ms
-      mediaRecorderRef.current = recorder;
-      console.debug('[REPLAY] Grabación iniciada:', mimeType);
-    } catch (err) {
-      console.warn('[REPLAY] MediaRecorder no disponible:', err);
-      mediaRecorderRef.current = null;
-    }
-    // ──────────────────────────────────────────────────────────────────
-
-
-
-
-
-    // Reset state on mount with dynamic positions based on orientation
-    const radius = Math.min(canvas.width, canvas.height) / 2 * 0.8;
-    const cx = canvas.width / 2;
-    const cy = canvas.height / 2;
-    
-    activeUnitsRef.current = activeUnitsConfig.map((config, index) => {
-      // Initialize brain for this class if not exists
-      if (!brainsRef.current.has(config.classId)) {
-        brainsRef.current.set(config.classId, new AIBrain(config.classId));
-      }
-      if (!decidersRef.current.has(config.classId)) {
-        decidersRef.current.set(config.classId, new AdaptiveDecider(config.classId));
-      }
-
-      // Distribute units in a circle
-      const angle = (index / activeUnitsConfig.length) * Math.PI * 2;
-      return {
-        ...config,
-        x: cx + Math.cos(angle) * radius,
-        y: cy + Math.sin(angle) * radius,
-        angle: angle + Math.PI, // Face towards center
-        currentHealth: config.health,
-        currentCooldown: 0,
-        frustration: 0,
-        flankDirection: Math.random() > 0.5 ? 1 : -1,
-        overload: 0,
-        isDashing: false,
-        dashTimer: 0,
-        learningPenaltyTimer: 0,
-        comboState: undefined,
-        combos: ComboSynthesizer.loadRegistry(config.classId, config)
-      };
-    });
+    setupInitialRobots();
     projectilesRef.current = [];
-    const particlesRef = { current: [] as any[] };
-    const floatingTextsRef = { current: [] as { x: number, y: number, text: string, color: string, life: number, maxLife: number }[] };
     isGameOverRef.current = false;
     lastUpdateRef.current = Date.now();
 
@@ -344,31 +493,117 @@ export default function Arena({ activeUnitsConfig, onLog, onStatsUpdate, onGameO
     const handleTriggerDash = () => {
       const player = activeUnitsRef.current.find(u => u.id === 'player_1');
       if (player && (player.overload || 0) >= 100 && !player.isDashing) {
+        if (isMultiplayer && roomId) {
+          sendOverrideDash(roomId, player.overload || 0);
+        } else {
+          executeDash('player_1');
+        }
+      }
+    };
+    
+    const executeDash = (playerId: string) => {
+      const player = activeUnitsRef.current.find(u => u.id === playerId);
+      if (player && !player.isDashing) {
         player.overload = 0;
         player.isDashing = true;
         player.dashTimer = DASH_DURATION; // Frames of dash
         player.learningPenaltyTimer = 180; // 3 seconds of no learning (at 60fps)
-        onLog(`[HANDLER] Override activado: Dash Evasivo. Aprendizaje suspendido.`, 'info');
+        onLogRef.current(`[HANDLER] Override activado por ${playerId}: Dash Evasivo.`, 'info');
       }
     };
+
     window.addEventListener('trigger-dash', handleTriggerDash);
 
-    const resolveCollision = (robot: RobotState, obs: Obstacle) => {
-      const closestX = Math.max(obs.x, Math.min(robot.x, obs.x + obs.width));
-      const closestY = Math.max(obs.y, Math.min(robot.y, obs.y + obs.height));
+    let socket: ReturnType<typeof getSocket> | null = null;
+    if (isMultiplayer && roomId) {
+      socket = connectToRoom(roomId);
       
-      const dx = robot.x - closestX;
-      const dy = robot.y - closestY;
-      const distance = Math.sqrt(dx * dx + dy * dy);
-      
-      if (distance < robot.radius) {
-        const overlap = robot.radius - distance;
-        // If exactly inside, push right to avoid NaN
-        const nx = distance === 0 ? 1 : dx / distance;
-        const ny = distance === 0 ? 0 : dy / distance;
+      socket.on('playerDashed', (playerId: string) => {
+        executeDash(playerId);
+      });
+
+      socket.on('stateUpdate', (snapshot: ArenaSnapshot) => {
+        snapshotsBufferRef.current.push(snapshot);
+        // Keep buffer size manageable
+        if (snapshotsBufferRef.current.length > 20) {
+          snapshotsBufferRef.current.shift();
+        }
+      });
+    }
+
+  const resolveCollision = (robot: RobotState, obs: Obstacle) => {
+    if (obs.shape === 'triangle' && obs.vertices) {
+        // Find closest point on polygon to circle center
+        let closestX = 0, closestY = 0;
+        let minDistanceSq = Infinity;
+        const vertices = obs.vertices;
+
+        for (let i = 0; i < vertices.length; i++) {
+          const next = (i + 1) % vertices.length;
+          const start = vertices[i];
+          const end = vertices[next];
+          
+          const l2 = (end.x - start.x) ** 2 + (end.y - start.y) ** 2;
+          let t = Math.max(0, Math.min(1, ((robot.x - start.x) * (end.x - start.x) + (robot.y - start.y) * (end.y - start.y)) / (l2 === 0 ? 1 : l2)));
+          const projX = start.x + t * (end.x - start.x);
+          const projY = start.y + t * (end.y - start.y);
+          
+          const distSq = (robot.x - projX) ** 2 + (robot.y - projY) ** 2;
+          if (distSq < minDistanceSq) {
+            minDistanceSq = distSq;
+            closestX = projX;
+            closestY = projY;
+          }
+        }
+
+        // Ray casting point inside polygon check
+        let isInside = false;
+        for (let i = 0, j = vertices.length - 1; i < vertices.length; j = i++) {
+          const xi = vertices[i].x, yi = vertices[i].y;
+          const xj = vertices[j].x, yj = vertices[j].y;
+          const intersect = ((yi > robot.y) !== (yj > robot.y)) && (robot.x < (xj - xi) * (robot.y - yi) / (yj - yi) + xi);
+          if (intersect) isInside = !isInside;
+        }
+
+        const distance = Math.sqrt(minDistanceSq);
+        if (isInside || distance < robot.radius) {
+          if (isInside) {
+             // Push outwards using the normal pointing from the inside to the closest edge
+             const overlap = robot.radius + distance;
+             const dx = closestX - robot.x;
+             const dy = closestY - robot.y;
+             const len = Math.sqrt(dx * dx + dy * dy);
+             const nx = len === 0 ? 1 : dx / len;
+             const ny = len === 0 ? 0 : dy / len;
+             robot.x += nx * overlap;
+             robot.y += ny * overlap;
+          } else {
+             const overlap = robot.radius - distance;
+             const dx = robot.x - closestX;
+             const dy = robot.y - closestY;
+             const nx = distance === 0 ? 1 : dx / distance;
+             const ny = distance === 0 ? 0 : dy / distance;
+             robot.x += nx * overlap;
+             robot.y += ny * overlap;
+          }
+        }
+      } else {
+        const closestX = Math.max(obs.x, Math.min(robot.x, obs.x + obs.width));
+        const closestY = Math.max(obs.y, Math.min(robot.y, obs.y + obs.height));
         
-        robot.x += nx * overlap;
-        robot.y += ny * overlap;
+        const dx = robot.x - closestX;
+        const dy = robot.y - closestY;
+        const distance = Math.sqrt(dx * dx + dy * dy);
+        
+        if (distance < robot.radius) {
+          const overlap = robot.radius - distance;
+          // If exactly inside, push right to avoid NaN
+          const nx = distance === 0 ? 1 : dx / distance;
+          const ny = distance === 0 ? 0 : dy / distance;
+          
+          robot.x += nx * overlap;
+          robot.y += ny * overlap;
+        }
       }
     };
 
@@ -379,14 +614,11 @@ export default function Arena({ activeUnitsConfig, onLog, onStatsUpdate, onGameO
       for (const other of allUnits) {
         if (other.id === unit.id) continue;
         if (other.currentHealth <= 0) continue;
-        if (unit.team && other.team && unit.team === other.team) continue;
+        if (unit.team && other.team && unit.team === other.team) continue; // Don't target allies
 
         const dx = other.x - unit.x;
         const dy = other.y - unit.y;
         const dist = Math.sqrt(dx * dx + dy * dy);
-
-        // VAPOR: Si el objetivo está oculto y a más de 200px, ignorarlo
-        if (other.isHidden && dist > 200) continue;
 
         if (dist < minDistance) {
           minDistance = dist;
@@ -396,32 +628,215 @@ export default function Arena({ activeUnitsConfig, onLog, onStatsUpdate, onGameO
       return bestTarget;
     };
 
+    // Check for config change and additions/removals (Live Edit Sync)
+    const syncRobotConfigs = () => {
+      const radius = Math.min(canvas.width, canvas.height) / 2 * 0.8;
+      const cx = canvas.width / 2;
+      const cy = canvas.height / 2;
+      const currentConfigs = activeUnitsConfigRef.current;
 
-    const updateUnit = (robot: RobotState, allUnits: RobotState[], obstacles: Obstacle[], shouldEvalAI: boolean) => {
-      if (robot.currentHealth <= 0) return;
+      // 1. Remove orphaned robots (those no longer in config, except enemies)
+      activeUnitsRef.current = activeUnitsRef.current.filter(u => {
+        if (u.team === 'enemy') return true;
+        return currentConfigs.some(config => config.id === u.id);
+      });
+
+      // 2. Update existing or Add new
+      currentConfigs.forEach((config, index) => {
+        const existing = activeUnitsRef.current.find(u => u.id === config.id);
+        
+        if (existing) {
+          // Update hardware if version changed
+          if (config.configVersion !== existing.configVersion) {
+            onLogRef.current(`[SISTEMA] Mutación Genética detectada en ${existing.name}. Resincronizando Instancia...`, 'info');
+            
+            const oldMaxHp = getEffectiveHealthMax(existing);
+            
+            // Override ALL root properties dynamically!
+            Object.assign(existing, config);
+            
+            const newMaxHp = getEffectiveHealthMax(existing);
+            
+            // Adjust ratio
+            if (oldMaxHp > 0) {
+                const ratio = existing.currentHealth / oldMaxHp;
+                existing.currentHealth = Math.min(newMaxHp, newMaxHp * ratio);
+            }
+            
+            // Regenerate combinations to inherit newly learned traits
+            existing.combos = ComboSynthesizer.loadRegistry(config.classId, config);
+          }
+        } else {
+          // Add NEW robot arriving late
+          onLogRef.current(`[SISTEMA] Nueva unidad ${config.name} desplegada en combate.`, 'info');
+          if (!brainsRef.current.has(config.classId)) {
+            brainsRef.current.set(config.classId, new AIBrain(config.classId));
+          }
+          const angle = (index / (currentConfigs?.length || 1)) * Math.PI * 2;
+          const newRobot: RobotState = {
+            ...config,
+            team: 'player',
+            logicChains: config.logicChains || [],
+            x: cx + Math.cos(angle) * radius,
+            y: cy + Math.sin(angle) * radius,
+            angle: angle + Math.PI,
+            currentHealth: config.health,
+            currentCooldown: 0,
+            state: 'ACTIVE',
+            respawnTimer: 0,
+            frustration: 0,
+            configVersion: config.configVersion || 0,
+            flankDirection: GlobalRNG.random() > 0.5 ? 1 : -1,
+            overload: 0,
+            isDashing: false,
+            dashTimer: 0,
+            learningPenaltyTimer: 0,
+            combos: ComboSynthesizer.loadRegistry(config.classId, config),
+            organs: [],
+            energy: 100,
+            maxEnergy: 100,
+            resonanceLevel: 0,
+            recentActions: [],
+            currentActionWindow: 0,
+            lastKillsInWindow: 0,
+            lastDamageDealtInWindow: 0,
+            lastDamageTakenInWindow: 0,
+            lastKnockbackDealtInWindow: 0,
+            behaviors: []
+          };
+          newRobot.currentHealth = getEffectiveHealthMax(newRobot);
+          activeUnitsRef.current.push(newRobot);
+        }
+      });
+    };
+
+    // Biological Sanitizer: Prevents numerical corruption (NaN/Infinity) from infecting the simulation
+  const sanitizeUnit = (unit: RobotState, canvasWidth: number, canvasHeight: number) => {
+    if (!Number.isFinite(unit.x)) unit.x = canvasWidth / 2;
+    if (!Number.isFinite(unit.y)) unit.y = canvasHeight / 2;
+    if (!Number.isFinite(unit.angle)) unit.angle = 0;
+    if (isNaN(unit.currentHealth) || !Number.isFinite(unit.currentHealth)) {
+      unit.currentHealth = unit.health || 100;
+    }
+    if (!Number.isFinite(unit.resonanceScore)) unit.resonanceScore = 0;
+    if (!Number.isFinite(unit.frustration)) unit.frustration = 0;
+    if (!Number.isFinite(unit.overload)) unit.overload = 0;
+  };
+
+  const updateUnit = (robot: RobotState, allUnits: RobotState[], obstacles: Obstacle[], shouldEvalAI: boolean, dt: number, isAutonomous: boolean) => {
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    
+    // Safety check first
+    sanitizeUnit(robot, canvas.width, canvas.height);
+
+    // --- LEVELED SIMULATION (LOD) ---
+    const totalUnits = allUnits.length;
+    // If there are many units, reduce AI evaluation frequency for units further from camera or less relevant
+    // (Simplified here: just skip frame-by-frame updates for non-essential systems if congested)
+    const isOvercrowded = totalUnits > 150;
+    const skipThisFrame = isOvercrowded && (robot.id.charCodeAt(0) % 2 === 0) && (Date.now() % 2 === 0);
+    
+    if (skipThisFrame) {
+      // Minimal position update for skipped frames
+      robot.x += (Math.cos(robot.angle) * getEffectiveSpeed(robot) * 0.5);
+      robot.y += (Math.sin(robot.angle) * getEffectiveSpeed(robot) * 0.5);
+      return;
+    }
+
+    // 1. Manejo de respawn/estados
+      const prevState = robot.state;
+      updateRespawn(robot, dt, canvas.width, canvas.height);
+      
+      // Si acaba de revivir, ya se reposicionó en updateRespawn
+      if (prevState === 'RESPAWNING' && robot.state === 'ACTIVE') {
+        onLogRef.current(`[SISTEMA] ${robot.name} reensamblado y listo.`, 'info');
+      }
+
+      if (robot.state !== 'ACTIVE') return;
+
+      // --- Bio-Resonance Armor Logic ---
+      if ((robot as any).isResonating) {
+        const alliesNear = allUnits.filter(u => u.id !== robot.id && u.team === robot.team && Math.hypot(u.x - robot.x, u.y - robot.y) < 150).length;
+        const resonanceBonus = Math.min(5, alliesNear) * 5;
+        robot.defense += resonanceBonus; 
+        
+        // Visual cue: resonance particles
+        if (GlobalRNG.random() < 0.1) {
+          particlesRef.current.push({
+            x: robot.x + (Math.random() - 0.5) * 50, y: robot.y + (Math.random() - 0.5) * 50,
+            vx: 0, vy: -1, life: 0.5, decay: 0.05, color: '#3b82f6', size: 2
+          });
+        }
+      }
+
+      // --- Summon Lifecycle Management ---
+      if (robot.isSummon) {
+         robot.lifespan = (robot.lifespan || 600) - 1;
+         if (robot.lifespan <= 0) {
+           robot.currentHealth = 0; // Trigger death/removal
+           addFloatingText(robot.x, robot.y, 'DESVINCULADO', '#94a3b8');
+         }
+      }
+
+      // Throttle logs for combat
+      const canLogCombat = GlobalRNG.random() < 0.1;
+
+      // 2. Comprobación de muerte
+      if (robot.currentHealth <= 0) {
+        if (robot.team === 'player') {
+          notifyRelationalTrauma(robot, allUnits);
+          addFloatingText(robot.x, robot.y, '¡VÍNCULO ROTO!', '#ef4444');
+        }
+        
+        AudioEcology.playDeath(robot.trauma || 0, (robot.hiveCompatibility || 0) > 0.5);
+        
+        handleRobotDeath(robot, waveManagerRef.current, onRewardRef.current);
+        
+        if (robot.team === 'enemy') {
+          waveManagerRef.current.onEnemyDefeated();
+          // Los enemigos no reviven, se eliminan directamente de la escena
+          activeUnitsRef.current = activeUnitsRef.current.filter(u => u.id !== robot.id);
+        }
+        return;
+      }
 
       if (robot.currentCooldown > 0) robot.currentCooldown--;
 
-      if (robot.comboLock && robot.comboLock.timer > 0) {
-          robot.comboLock.timer--;
-          if (robot.comboLock.timer <= 0) {
-              robot.comboLock = undefined;
+      // Tactical Scribe Window Management
+      robot.currentActionWindow = (robot.currentActionWindow || 0) + 1;
+      if (robot.currentActionWindow >= 300) { // Every 5 seconds evaluate sequence
+        const discovery = TacticalScribe.evaluateRecentSequence(
+          robot, 
+          robot.lastKillsInWindow || 0,
+          robot.lastDamageDealtInWindow || 0,
+          robot.lastDamageTakenInWindow || 0,
+          robot.lastKnockbackDealtInWindow || 0,
+          wave
+        );
+        if (discovery) {
+          addFloatingText(robot.x, robot.y - 60, `¡DOCTRINA EMERGENTE: ${discovery.name}!`, '#fbbf24');
+          onLogRef.current(`[DESCUBRIMIENTO] ${robot.name} ha sintetizado una nueva técnica: ${discovery.name}.`, 'learning');
+          
+          // Visual flare
+          for (let i = 0; i < 20; i++) {
+            particlesRef.current.push({
+              x: robot.x, y: robot.y,
+              vx: (Math.random() - 0.5) * 10,
+              vy: (Math.random() - 0.5) * 10,
+              life: 1, decay: 0.02, color: '#fbbf24', size: 4
+            });
           }
-      }
-
-      if (robot.targetLockTimer && robot.targetLockTimer > 0) {
-          robot.targetLockTimer--;
-          if (robot.targetLockTimer <= 0) {
-              robot.targetLockId = undefined;
-              robot.targetLockTimer = undefined;
-          }
+        }
+        robot.currentActionWindow = 0;
+        robot.lastKillsInWindow = 0;
+        robot.lastDamageDealtInWindow = 0;
+        robot.lastDamageTakenInWindow = 0;
+        robot.lastKnockbackDealtInWindow = 0;
       }
 
       // Initial target find if null
-      if (robot.targetLockId) {
-          const t = allUnits.find(u => u.id === robot.targetLockId && u.currentHealth > 0);
-          if (t) robot.currentTargetId = t.id;
-      } else if (!robot.currentTargetId) {
+      if (!robot.currentTargetId) {
         const t = findTarget(robot, allUnits);
         if (t) robot.currentTargetId = t.id;
       }
@@ -502,7 +917,7 @@ export default function Arena({ activeUnitsConfig, onLog, onStatsUpdate, onGameO
         color: debugLineColor
       };
 
-      const healthPercent = robot.currentHealth / robot.health;
+      const healthPercent = robot.currentHealth / getEffectiveHealthMax(robot);
       let targetAngle = robot.angle;
       let moving = false;
       let speedMult = 1;
@@ -511,67 +926,144 @@ export default function Arena({ activeUnitsConfig, onLog, onStatsUpdate, onGameO
       robot.frustration = robot.frustration || 0;
       robot.flankDirection = robot.flankDirection || 1;
 
-      const hpPercent = robot.currentHealth / robot.health;
-      const deciderParaNav = decidersRef.current.get(robot.classId);
-      const waypointsNav = waypointsRef.current;
-
-      if (!hasLOS && !hasClearLOS && target) {
-        // --- Sin línea de visión: intentar flanquear usando waypoints ---
+      if (!hasLOS) {
         robot.frustration++;
-        const wpActual = robot.currentWaypointIdx ?? -1;
-        if (deciderParaNav && waypointsNav.length > 0 && robot.frustration > 20) {
-          const wpIdx = deciderParaNav.elegirWaypointFlanqueo(
-            robot.x, robot.y,
-            target.x, target.y,
-            waypointsNav, wpActual
-          );
-          if (wpIdx >= 0) {
-            robot.currentWaypointIdx = wpIdx;
-            robot.frustration = 0; // Reiniciar frustración al tener nuevo objetivo
-          }
-        }
-
-        // Navegar hacia el waypoint asignado (si existe), si no: oscilar hacia el enemigo
-        const wp = robot.currentWaypointIdx !== undefined && waypointsNav[robot.currentWaypointIdx];
-        if (wp) {
-          targetAngle = Math.atan2(wp.y - robot.y, wp.x - robot.x);
-          // Si llegó cerca del waypoint, liberarlo
-          if (Math.hypot(wp.x - robot.x, wp.y - robot.y) < 40) {
-            robot.currentWaypointIdx = undefined;
-          }
-        } else {
-          targetAngle = angleToEnemy + Math.sin(Date.now() / 300) * 0.4 * robot.flankDirection;
-        }
-        moving = true;
-        speedMult = 0.8 + (robot.aggressiveness * 0.4);
-      } else if (hasClearLOS && deciderParaNav?.necesitaCobertura(hpPercent, distance)) {
-        // --- HP bajo: buscar cobertura detrás de obstáculo ---
-        if (robot.frustration > 0) robot.frustration -= 2;
-        if (robot.frustration < 0) robot.frustration = 0;
-        // Moverse lateralmente al enemigo para pasar detrás de obstáculo
-        targetAngle = angleToEnemy + (Math.PI / 2) * robot.flankDirection;
-        moving = true;
-        speedMult = 0.9; // Movimiento más rápido para buscar cobertura
       } else {
-        // --- Comportamiento estándar de combate ---
         if (robot.frustration > 0) robot.frustration -= 2;
         if (robot.frustration < 0) robot.frustration = 0;
-        const optimalDistance = 100 + (robot.evasion * 200) - (robot.aggressiveness * 100);
-        if (distance > optimalDistance + 50) {
-          targetAngle = angleToEnemy;
-          moving = true;
-          speedMult = 0.8 + (robot.aggressiveness * 0.4);
-        } else if (distance < optimalDistance - 50) {
-          targetAngle = angleToEnemy + Math.PI;
-          moving = true;
-          speedMult = 0.6 + (robot.evasion * 0.5);
-        } else {
-          targetAngle = angleToEnemy + (Math.PI / 2) * robot.flankDirection;
-          moving = true;
-          speedMult = 0.5 + (robot.evasion * 0.5);
-        }
       }
 
+      // 1. Efecto Visible: Trauma -> Altera radicalmente la distancia óptima (fomenta huida)
+      const optimalDistance = 100 + (robot.evasion * 200) - (robot.aggressiveness * 100) + ((robot.trauma || 0) * 250);
+
+      if (distance > optimalDistance + 50 || !hasLOS) {
+        targetAngle = angleToEnemy + (!hasLOS ? Math.sin(Date.now() / 300) * 0.3 * robot.flankDirection : 0);
+        moving = true;
+        speedMult = 0.8 + (robot.aggressiveness * 0.4);
+      } else if (distance < optimalDistance - 50) {
+        targetAngle = angleToEnemy + Math.PI;
+        moving = true;
+        speedMult = 0.6 + (robot.evasion * 0.5);
+      } else {
+        targetAngle = angleToEnemy + (Math.PI / 2) * robot.flankDirection;
+        moving = true;
+        speedMult = 0.5 + (robot.evasion * 0.5);
+      }
+
+      // 1. Efecto Visible Continúado: Trauma -> Glitches Visuales y Error Motriz
+      if ((robot.trauma || 0) > 0.3 && GlobalRNG.random() < (robot.trauma! * 0.05)) {
+           if (GlobalRNG.random() < 0.1) addFloatingText(robot.x, robot.y - 30, 'TRAUMA_GLITCH', '#ef4444');
+           robot.angle += (GlobalRNG.random() - 0.5) * 2;
+           speedMult *= (GlobalRNG.random() * 0.5 + 0.5); // Tropezones, lentitud aleatoria
+      }
+
+      // --- COGNITIVE SIGNATURE BEHAVIOR OVERRIDES ---
+      const signature = robot.cognitiveSignature;
+      const intensity = robot.signatureIntensity || 0.5;
+
+      if (signature === 'ORBITAL') {
+          // Circle around target dynamically
+          const orbitalPhase = Date.now() / (1000 - robot.speed * 50);
+          targetAngle = angleToEnemy + (Math.PI / 2 + Math.sin(orbitalPhase) * 0.8) * robot.flankDirection;
+          moving = true;
+          speedMult *= 1.2;
+      } else if (signature === 'BERSERK') {
+          // Direct aggression, ignores optimal distance
+          targetAngle = angleToEnemy;
+          moving = true;
+          speedMult *= 1.4;
+          if (distance < 120) speedMult *= 1.8; // Desperate push
+      } else if (signature === 'GLITCHED') {
+          // Erratic, unstable vectors
+          if (GlobalRNG.random() < 0.05) {
+              addFloatingText(robot.x, robot.y - 30, 'ERR_NUM_OVERFLOW', '#ef4444');
+              robot.angle += (GlobalRNG.random() - 0.5) * 3;
+          }
+          targetAngle = robot.angle + (GlobalRNG.random() - 0.5) * 0.5;
+          moving = true;
+          speedMult *= 0.7;
+      } else if (signature === 'COLLECTIVE') {
+          // Moves strictly with the enjambre logic (handled below)
+          speedMult *= 0.9;
+      }
+
+      // --- MODULAR BEHAVIOR EXECUTION ---
+      if (robot.behaviors) {
+        robot.behaviors.forEach(behavior => {
+          if (behavior.cooldown && behavior.cooldown > 0) {
+            behavior.cooldown--;
+            return;
+          }
+
+          if (behavior.type === 'MELEE' && distance < 200 && hasLOS) {
+             // Charge logic: Intense burst of speed
+             if (GlobalRNG.random() < 0.05 * behavior.intensity) {
+               robot.isDashing = true;
+               robot.dashTimer = 30; // 0.5s dash
+               addFloatingText(robot.x, robot.y, 'EMBESTIDA', '#ef4444');
+               behavior.cooldown = 120;
+             }
+          } else if (behavior.type === 'SUPPORT') {
+             // Heal nearest ally if wounded
+             const allies = allUnits.filter(u => u.team === robot.team && u.id !== robot.id && u.currentHealth < getEffectiveHealthMax(u) * 0.9);
+             if (allies.length > 0) {
+                const nearestAlly = allies.sort((a,b) => Math.hypot(a.x-robot.x, a.y-robot.y) - Math.hypot(b.x-robot.x, b.y-robot.y))[0];
+                const allyDist = Math.hypot(nearestAlly.x - robot.x, nearestAlly.y - robot.y);
+                if (allyDist < 250) {
+                    nearestAlly.currentHealth = Math.min(getEffectiveHealthMax(nearestAlly), nearestAlly.currentHealth + (10 * behavior.intensity));
+                    if (GlobalRNG.random() < 0.1) addFloatingText(nearestAlly.x, nearestAlly.y, '+BIO_REP', '#10b981');
+                    behavior.cooldown = 40;
+                    
+                    // Draw support line
+                    particlesRef.current.push({
+                        x: robot.x, y: robot.y,
+                        vx: (nearestAlly.x - robot.x) / 10,
+                        vy: (nearestAlly.y - robot.y) / 10,
+                        life: 0.2, decay: 0.1, color: '#10b981', size: 2
+                    });
+                }
+             }
+          } else if (behavior.type === 'SUMMONER' && allUnits.length < 60) {
+             // Spawn a micro-drone (Summon)
+             if (GlobalRNG.random() < 0.008 * behavior.intensity) {
+                const drone: RobotState = {
+                    ...robot,
+                    id: `sum_${robot.id}_${Date.now()}_${Math.floor(GlobalRNG.random()*1000)}`,
+                    name: 'Micro-Zangano',
+                    health: robot.health * 0.15,
+                    currentHealth: robot.health * 0.15,
+                    radius: 4,
+                    speed: robot.speed * 1.6,
+                    damage: robot.damage * 0.4,
+                    team: robot.team,
+                    isSummon: true,
+                    lifespan: 500,
+                    behaviors: [{ type: 'MELEE', intensity: 1.0 }],
+                    organs: [], energy: 50, maxEnergy: 50, resonanceLevel: 1, recentActions: [], currentActionWindow: 0,
+                    lastKillsInWindow: 0, lastDamageDealtInWindow: 0, lastDamageTakenInWindow: 0, lastKnockbackDealtInWindow: 0,
+                    morale: 1.0, trauma: 0, resonantCohesion: 1.0, socialMemory: {}, hiveCompatibility: 1.0
+                };
+                birthQueueRef.current.push(drone);
+                addFloatingText(robot.x, robot.y, 'GENESIS', '#60a5fa');
+                behavior.cooldown = 400; // ~6 seconds
+             }
+          } else if (behavior.type === 'PARASITE' && distance < 100 && target) {
+             // Infect enemy
+             target.currentHealth -= 2 * behavior.intensity;
+             target.currentEntropy = Math.min(1.0, (target.currentEntropy || 0) + 0.02);
+             if (GlobalRNG.random() < 0.05) {
+                addFloatingText(target.x, target.y, 'INFECTO', '#a855f7');
+             }
+             behavior.cooldown = 20;
+          } else if (behavior.type === 'SURVIVALIST' && healthPercent < 0.4) {
+             // Tactical retreat
+             targetAngle = angleToEnemy + Math.PI + (GlobalRNG.random() - 0.5) * 0.5;
+             moving = true;
+             speedMult *= 1.3;
+             if (GlobalRNG.random() < 0.05) addFloatingText(robot.x, robot.y, 'EVASIÓN', '#fbbf24');
+          }
+        });
+      }
 
       let logicActionTriggered = false;
       
@@ -586,27 +1078,36 @@ export default function Arena({ activeUnitsConfig, onLog, onStatsUpdate, onGameO
         const combo = robot.combos?.find(c => c.id === robot.comboState?.comboId);
         const brain = brainsRef.current.get(robot.classId);
         if (combo) {
-          ComboExecutor.process(robot, combo, onLog, projectilesRef.current, particlesRef.current, targetAngle, brain);
+          const enemiesCount = allUnits.filter(u => u.team !== robot.team && u.currentHealth > 0).length;
+          ComboExecutor.process(robot, combo, onLogRef.current, projectilesRef.current, particlesRef.current, targetAngle, enemiesCount, brain);
         } else {
             robot.comboState.isFinished = true;
         }
       } else {
           const brain = brainsRef.current.get(robot.classId);
-          const decider = decidersRef.current.get(robot.classId);
-          if (brain && decider && shouldEvalAI) {
+          
+          robot.lastAIEvalTimer = robot.lastAIEvalTimer || Date.now() - Math.random() * 200;
+          const timeSinceEval = Date.now() - robot.lastAIEvalTimer;
+          const evalLatency = 100 + (robot.currentEntropy || 0) * 150 + (1 - (robot.currentMood || 0)) * 50; 
+          
+          if (brain && timeSinceEval > evalLatency) {
+              robot.lastAIEvalTimer = Date.now() + Math.random() * 20; // Slight jitter on reset
               const threats = brain.analyzeThreats(robot, projectilesRef.current);
               
+              // Dynamic Tactics Adjustment
+              brain.updateTactics(robot, threats);
+              
               const abilityContext = {
-                  hpPercent: robot.currentHealth / robot.health,
+                  hpPercent: robot.currentHealth / getEffectiveHealthMax(robot),
                   ovrPercent: (robot.overload || 0) / 100,
                   enemyCount: allUnits.filter(u => u.id !== robot.id && u.team !== robot.team && u.currentHealth > 0).length,
-                  avgEnemyDist: distance, 
+                  avgEnemyDist: distance, // Simplified for now
                   isPinned: threats.length > 2,
                   targetBehindWall: !hasClearLOS
               };
               
               const aiContext = {
-                  hpPercent: robot.currentHealth / robot.health,
+                  hpPercent: robot.currentHealth / getEffectiveHealthMax(robot),
                   incomingProjectiles: threats.length,
                   nearestEnemyDist: threats.length > 0 ? threats[0].distance : distance,
                   overheatPercent: 0,
@@ -614,115 +1115,18 @@ export default function Arena({ activeUnitsConfig, onLog, onStatsUpdate, onGameO
                   recentDamageTaken: robot.damageFlashTimer || 0
               };
 
-              const activeEnemies = allUnits.filter(u => u.id !== robot.id && u.team !== robot.team && u.currentHealth > 0);
-              const decision = decider.evaluateAbilitiesAndChains(
-                  robot.id,
-                  aiContext,
-                  abilityContext,
-                  robot.abilityCooldowns || {}, // cooldowns
-                  hasClearLOS, 
-                  [], // availableChains
-                  isAutonomousMode,
-                  robot.robotAbilities || [],
-                  robot,
-                  activeEnemies,
-                  projectilesRef.current
-              );
-
-              if (decision?.debugInfo) {
-                  (robot as any)._decisionDebug = decision.debugInfo;
-              }
-
-              if (decision?.ability) {
-                 const ability = decision.ability;
-                 // Reduce OVR
-                 robot.overload = (robot.overload || 0) * 100 - ability.ovrCost;
-                 if (robot.overload < 0) robot.overload = 0; // fallback if math drift
-                 robot.overload /= 100; // Assuming previous code treats overload as 0..100 directly. WAIT. The previous code does `ovrPercent: (robot.overload || 0) / 100`, so overload is 0..100.
-                 robot.overload = Math.max(0, (robot.overload || 0) - ability.ovrCost);
-
-                 // Set cooldown map
-                 robot.abilityCooldowns = robot.abilityCooldowns || {};
-                 robot.abilityCooldowns[ability.id] = ability.cooldown;
-
-                 robot.lastSkillUsed = ability.id;
-                 robot.skillTimestamp = Date.now();
-
-                 addFloatingText(robot.x, robot.y - 40, `⚡ ${ability.name}`, '#c084fc');
-                 onLog(`[IA] ${robot.name} usa: ${ability.name}`, 'combat');
-                 loggerRef.current.logEvent({ robotId: robot.id, type: 'ability_use', detail: ability.name });
-
-                 // Apply ability effect timings & state
-                 if (ability.id === 'dash_burst' || ability.id === 'evasive_step') {
-                    robot.isDashing = true;
-                    robot.dashTimer = ability.id === 'dash_burst' ? 20 : 10;
-                 } else if (ability.id === 'overheat') {
-                    robot.overheatTimer = ability.duration || 300;
-                 } else if (ability.id === 'stasis_shield') {
-                    robot.stasisShieldTimer = ability.duration || 180;
-                 } else if (ability.id === 'temporal_shift') {
-                    robot.isInvulnerable = true;
-                    robot.rockShieldTimer = ability.duration || 24;
-                    robot.x += Math.cos(robot.angle) * 120;
-                    robot.y += Math.sin(robot.angle) * 120;
-                    for (let i = 0; i < 5; i++) {
-                        particlesRef.current.push({
-                          x: robot.x - Math.cos(robot.angle) * (i * 20),
-                          y: robot.y - Math.sin(robot.angle) * (i * 20),
-                          vx: 0, vy: 0, life: 1, decay: 0.05, color: robot.color, size: robot.radius
-                        });
-                    }
-                 } else if (ability.id === 'gravity_well') {
-                    interactiveElementsRef.current.push({
-                      id: 'grav_' + Date.now() + Math.random(),
-                      x: aimTarget.x,
-                      y: aimTarget.y,
-                      radius: 120,
-                      type: 'gravity_well',
-                      isActive: true,
-                      timer: ability.duration || 90
-                    });
-                 } else if (ability.id === 'phase_barrier') {
-                    robot.isPhaseShielded = true;
-                    robot.phaseShieldTimer = ability.duration || 150;
-                    robot.phaseShieldHp = 100;
-                 } else if (ability.id === 'kinetic_burst') {
-                    projectilesRef.current.push({
-                        id: `proj_${Date.now()}_${Math.random().toString(36).substr(2, 9)}`,
-                        x: robot.x + Math.cos(targetAngle) * robot.radius,
-                        y: robot.y + Math.sin(targetAngle) * robot.radius,
-                        vx: Math.cos(targetAngle) * 25,
-                        vy: Math.sin(targetAngle) * 25,
-                        damage: 35, ownerId: robot.id, active: true, life: 150, color: '#00FFFF', radius: 8, weaponType: 'gauss',
-                        isNova: false,
-                        pierces: true
-                    });
-                 } else if (ability.id === 'quantum_leap') {
-                    robot.x = aimTarget.x - Math.cos(targetAngle) * 80;
-                    robot.y = aimTarget.y - Math.sin(targetAngle) * 80;
-                    interactiveElementsRef.current.push({
-                      id: 'quant_' + Date.now() + Math.random(),
-                      x: robot.x,
-                      y: robot.y,
-                      radius: 150,
-                      type: 'quantum_shockwave',
-                      isActive: true,
-                      timer: 15
-                    });
-                 }
-                 // activeAbilityId could be used for channelled ones
-                 robot.activeAbilityId = ability.id;
-              }
-              // Fallback disabled legacy
-              else if (robot.combos && robot.combos.length > 0) {
-                 const chosenCombo = brain.decideCombo(robot, threats, robot.combos, isAutonomousMode);
+              // Re-use AdaptiveDecider instance that holds the integrated knowledge base
+              // Note: For now using decideCombo to keep it simple, but wiring adaptiveDecider later
+              // For now, let's keep the existing Combo selection, but update the evaluateAbility hook
+              if (robot.combos && robot.combos.length > 0) {
+                 const chosenCombo = brain.decideCombo(robot, threats, robot.combos, isAutonomous);
                  if (chosenCombo) {
-                   addFloatingText(robot.x, robot.y - 40, `⚡ USANDO: ${chosenCombo.name}`, '#c084fc');
-                   onLog(`[IA] ${robot.name} inicia Combo: ${chosenCombo.name}`, 'combat');
-                   loggerRef.current.logEvent({ robotId: robot.id, type: 'ability_use', detail: chosenCombo.name });
+                   addFloatingText(robot.x, robot.y - 40, `⚡ Ejecutando: ${chosenCombo.name}`, '#c084fc');
+                   onLogRef.current(`[IA] ${robot.name} inicia Combo: ${chosenCombo.name}`, 'combat');
                    robot.comboState = { comboId: chosenCombo.id, comboName: chosenCombo.name, currentStepIndex: 0, stepTimer: 0, isFinished: false, isFailed: false };
                    logicActionTriggered = true;
-                   ComboExecutor.process(robot, chosenCombo, onLog, projectilesRef.current, particlesRef.current, targetAngle, brain);
+                   const enemiesCount = allUnits.filter(u => u.team !== robot.team && u.currentHealth > 0).length;
+                   ComboExecutor.process(robot, chosenCombo, onLogRef.current, projectilesRef.current, particlesRef.current, targetAngle, enemiesCount, brain);
                  }
               }
           }
@@ -743,80 +1147,165 @@ export default function Arena({ activeUnitsConfig, onLog, onStatsUpdate, onGameO
         targetAngle = robot.angle;
         for (let i = 0; i < 3; i++) {
           particlesRef.current.push({
-            x: robot.x + (Math.random() - 0.5) * 10,
-            y: robot.y + (Math.random() - 0.5) * 10,
-            vx: -Math.cos(robot.angle) * (Math.random() * 2 + 1),
-            vy: -Math.sin(robot.angle) * (Math.random() * 2 + 1),
-            life: 1, decay: Math.random() * 0.05 + 0.02, color: robot.color, size: Math.random() * 4 + 2
+            x: robot.x + (GlobalRNG.random() - 0.5) * 10,
+            y: robot.y + (GlobalRNG.random() - 0.5) * 10,
+            vx: -Math.cos(robot.angle) * (GlobalRNG.random() * 2 + 1),
+            vy: -Math.sin(robot.angle) * (GlobalRNG.random() * 2 + 1),
+            life: 1, decay: GlobalRNG.random() * 0.05 + 0.02, color: robot.color, size: GlobalRNG.random() * 4 + 2
           });
         }
       }
 
       if (!robot.isDashing && robot.currentCooldown <= 0 && distance < 500 && hasLOS) {
-          const inaccuracy = (1 - robot.aggressiveness) * 0.15 * (Math.random() - 0.5);
+          // 1 y 2. Efecto Visible: Trauma causa dispersión, la Cohesión reduce la dispersión (bonus de precisión)
+          const baseSpread = (1 - robot.aggressiveness) * 0.15;
+          const traumaSpread = (robot.trauma || 0) * 0.8; // Fuerte dispersión por trauma
+          const cohesionBonus = ((robot.resonantCohesion || 1.0) - 1.0) * 0.2; // Bonus de precisión basado en cohesión por encima de 1.0
+          
+          let totalSpread = baseSpread + traumaSpread - cohesionBonus;
+          if (totalSpread < 0) totalSpread = 0; // Tiro de pura precisión si la cohesión es gigante
+          
+          const inaccuracy = totalSpread * (GlobalRNG.random() - 0.5);
           const shootAngle = angleToEnemy + inaccuracy;
           
           let projSpeed = 10;
-          let projColor = robot.color;
-          let isNova = false;
-
-          let fireCooldown = robot.cooldown;
-
-          if (robot.weaponType === 'plasma') {
-             projSpeed = 6;
-             if (robot.activeAbilityId === 'plasma_nova') {
-                isNova = true; // Use nova flag for VisualEffects
-                projSpeed = 8;
-                robot.activeAbilityId = null; // Consume
-             }
-          } else if (robot.weaponType === 'gauss') {
-             projSpeed = 16;
-          } else if (robot.weaponType === 'blaster') {
-             if (robot.overheatTimer && robot.overheatTimer > 0) {
-                fireCooldown = Math.max(10, robot.cooldown / 2); // Double fire rate
-                projColor = '#f97316'; // Orange shots during overheat
-             }
-          }
+          if (robot.weaponType === 'plasma') projSpeed = 6;
+          else if (robot.weaponType === 'gauss') projSpeed = 16;
 
           projectilesRef.current.push({
-            id: `proj_${Date.now()}_${Math.random().toString(36).substr(2, 9)}`,
+            id: `proj_${Date.now()}_${GlobalRNG.random().toString(36).substr(2, 9)}`,
             x: robot.x + Math.cos(shootAngle) * robot.radius,
             y: robot.y + Math.sin(shootAngle) * robot.radius,
             vx: Math.cos(shootAngle) * projSpeed,
             vy: Math.sin(shootAngle) * projSpeed,
-            damage: robot.damage, ownerId: robot.id, active: true, life: 100, color: projColor, radius: 4, weaponType: robot.weaponType,
-            isNova
+            damage: getEffectiveDamage(robot), ownerId: robot.id, active: true, life: 100, color: robot.color, radius: 4, weaponType: robot.weaponType
           });
+          
+          // Record core action
+          const enemiesCount = allUnits.filter(u => u.team !== robot.team && u.currentHealth > 0).length;
+          TacticalScribe.recordAction(robot, 'shoot', enemiesCount);
 
-          // Tank recoil application
-          if (robot.robotAbilities?.includes('stab_mode')) {
-             robot.tankRecoilOffset = {
-                x: -Math.cos(shootAngle) * 2,
-                y: -Math.sin(shootAngle) * 2
-             };
-          }
-
-          robot.currentCooldown = fireCooldown;
-          onLog(`${robot.name} dispara!`, 'combat');
+          robot.currentCooldown = robot.cooldown;
+          
+          // Audio Ecology Shoot
+          AudioEcology.playShoot(robot.weaponType, robot.aggressiveness, robot.trauma || 0);
+          
+          if (canLogCombat) onLogRef.current(`${robot.name} dispara!`, 'combat');
       }
 
       let diff = targetAngle - robot.angle;
-      while (diff < -Math.PI) diff += Math.PI * 2;
-      while (diff > Math.PI) diff -= Math.PI * 2;
+      // Normalize angle diff to -PI to PI
+      diff = Math.atan2(Math.sin(diff), Math.cos(diff));
       robot.angle += diff * 0.1;
+      
+      // Keep angle in common bounds
+      if (!Number.isFinite(robot.angle)) {
+        robot.angle = 0;
+      }
 
-      // Smart Movement with Wall Sliding + modificadores de terreno (Dunas)
+      // Smart Movement & Resonance Swarming Phase
       if (moving) {
-        const terrenoMult = robot.speedModifier ?? 1.0;
-        let vx = Math.cos(robot.angle) * robot.speed * speedMult * terrenoMult;
-        let vy = Math.sin(robot.angle) * robot.speed * speedMult * terrenoMult;
+        let baseVx = Math.cos(robot.angle) * getEffectiveSpeed(robot) * speedMult;
+        let baseVy = Math.sin(robot.angle) * getEffectiveSpeed(robot) * speedMult;
+
+        // Neural Swarm Resonance (Flocking + Sincronización emergente)
+        let sepX = 0;
+        let sepY = 0;
+        let resonanceCount = 0;
+        const mood = robot.currentMood || 0;
+        
+        // Personal space varies drastically by mood:
+        // Disciplined (+1 mood) = very tight formations (small space)
+        // Panicked (-1 mood) = scattered, chaotic (large space)
+        const personalSpace = robot.radius * 2 * (1 - (mood * 0.5)); 
+        
+        for (const other of allUnits) {
+          if (other.id === robot.id || other.team !== robot.team || other.currentHealth <= 0) continue;
+          
+          const ox = other.x - robot.x;
+          const oy = other.y - robot.y;
+          const dist = Math.max(0.1, Math.hypot(ox, oy));
+
+          // Biomechanical Bonding Logic
+          if (dist < 150) {
+            if (!robot.socialMemory) robot.socialMemory = {};
+            if (!robot.socialMemory[other.id]) {
+              robot.socialMemory[other.id] = { targetId: other.id, trust: 0, proximityTicks: 0, sharedCombatEvents: 0 };
+            }
+            const bond = robot.socialMemory[other.id];
+            bond.proximityTicks++;
+            if (bond.proximityTicks % 300 === 0) { // Every 5 seconds approx at 60fps
+               const oldTrust = bond.trust;
+               bond.trust = Math.min(1.0, bond.trust + 0.05);
+               if (oldTrust < 0.5 && bond.trust >= 0.5) {
+                 addFloatingText(robot.x, robot.y - 20, 'VÍNCULO ESTABLECIDO', '#2dd4bf');
+               }
+            }
+          }
+          
+          if (dist < personalSpace * 2) {
+            // Check resonance (Are we behaving similarly? similar mood, same target)
+            const otherMood = other.currentMood || 0;
+            const moodMatch = Math.abs(mood - otherMood) < 0.2;
+            const targetMatch = robot.currentTargetId === other.currentTargetId;
+            
+            // 2. Efecto Visible Continúado: Cohesión y Hive Link unen orgánicamente a las unidades
+            const hiveBonus = (robot.hiveCompatibility || 0) * 0.3; // Atracción por colmena
+            const cohesionReach = (robot.resonantCohesion || 1.0);
+            
+            if ((moodMatch && targetMatch && dist < personalSpace) || dist < (personalSpace + 30) * cohesionReach) {
+               resonanceCount++;
+               // Fusión blanda permitida. Atracción hacia el centroide del enjambre.
+               sepX += (ox / dist) * (0.2 + hiveBonus); 
+               sepY += (oy / dist) * (0.2 + hiveBonus);
+            } else if (dist < personalSpace) {
+               // Soft Collision / Separation for strangers or different moods
+               const force = (personalSpace - dist) / personalSpace;
+               sepX -= (ox / dist) * force * 1.5;
+               sepY -= (oy / dist) * force * 1.5;
+            }
+          }
+        }
+        
+        robot.resonanceScore = resonanceCount;
+
+        // Micro-desincronización orgánica (evita el "glitch" 100% perfecto)
+        // Aplicamos muy pequeña variación dependiendo de la entropía de la unidad.
+        const microDesync = (robot.currentEntropy || 0) * (GlobalRNG.random() - 0.5) * 1.5;
+        
+        let vx = baseVx + sepX + microDesync;
+        let vy = baseVy + sepY + microDesync;
 
         const checkOverlap = (nx: number, ny: number) => {
           for (const obs of obstacles) {
-            const closestX = Math.max(obs.x, Math.min(nx, obs.x + obs.width));
-            const closestY = Math.max(obs.y, Math.min(ny, obs.y + obs.height));
-            const distSq = (nx - closestX)**2 + (ny - closestY)**2;
-            if (distSq < robot.radius * robot.radius) return true;
+            if (obs.shape === 'triangle' && obs.vertices) {
+              let minDistanceSq = Infinity;
+              const vertices = obs.vertices;
+              for (let i = 0; i < vertices.length; i++) {
+                const next = (i + 1) % vertices.length;
+                const start = vertices[i];
+                const end = vertices[next];
+                const l2 = (end.x - start.x) ** 2 + (end.y - start.y) ** 2;
+                let t = Math.max(0, Math.min(1, ((nx - start.x) * (end.x - start.x) + (ny - start.y) * (end.y - start.y)) / (l2 === 0 ? 1 : l2)));
+                const projX = start.x + t * (end.x - start.x);
+                const projY = start.y + t * (end.y - start.y);
+                const distSq = (nx - projX) ** 2 + (ny - projY) ** 2;
+                if (distSq < minDistanceSq) minDistanceSq = distSq;
+              }
+              let isInside = false;
+              for (let i = 0, j = vertices.length - 1; i < vertices.length; j = i++) {
+                const xi = vertices[i].x, yi = vertices[i].y;
+                const xj = vertices[j].x, yj = vertices[j].y;
+                const intersect = ((yi > ny) !== (yj > ny)) && (nx < (xj - xi) * (ny - yi) / (yj - yi) + xi);
+                if (intersect) isInside = !isInside;
+              }
+              if (isInside || minDistanceSq < robot.radius * robot.radius) return true;
+            } else {
+              const closestX = Math.max(obs.x, Math.min(nx, obs.x + obs.width));
+              const closestY = Math.max(obs.y, Math.min(ny, obs.y + obs.height));
+              const distSq = (nx - closestX)**2 + (ny - closestY)**2;
+              if (distSq < robot.radius * robot.radius) return true;
+            }
           }
           return false;
         };
@@ -831,9 +1320,14 @@ export default function Arena({ activeUnitsConfig, onLog, onStatsUpdate, onGameO
           }
         }
         
-        robot.x += vx;
-        robot.y += vy;
+        if (isFinite(vx) && isFinite(vy)) {
+          robot.x += vx;
+          robot.y += vy;
+        }
       }
+
+      if (!isFinite(robot.x)) robot.x = canvas.width / 2;
+      if (!isFinite(robot.y)) robot.y = canvas.height / 2;
 
       robot.x = Math.max(robot.radius, Math.min(canvas.width - robot.radius, robot.x));
       robot.y = Math.max(robot.radius, Math.min(canvas.height - robot.radius, robot.y));
@@ -842,39 +1336,85 @@ export default function Arena({ activeUnitsConfig, onLog, onStatsUpdate, onGameO
     let screenShake = 0;
     let globalRedFlash = 0;
 
+    // Helper interpolator
+    const lerp = (start: number, end: number, t: number) => start + (end - start) * t;
+    let timeAccumulator = 0;
+
     const gameLoop = () => {
       if (isGameOverRef.current) return;
 
       const activeUnits = activeUnitsRef.current;
       const currentObstacles = obstaclesRef.current;
+      const currentBiome = biomeRef.current;
+      const currentAutonomous = isAutonomousModeRef.current;
 
-      // === ZONA DE CONTENCIÓN (Storm) ===
-      // Tasa de contracción: 3 px/s → el mapa se vuelve peligroso en ~30-45s
+      const buffer = snapshotsBufferRef.current;
+      // ... we will skip some buffer lines for clarity, actually let's use the exact TargetContent
+
+      if (isMultiplayer && buffer.length > 1) {
+        // Interpolation
+        const renderTime = Date.now() - 100; // 100ms INTERPOLATION DELAY
+        
+        let iterations = 0;
+        while (buffer.length > 2 && buffer[1].timestamp <= renderTime && iterations < 100) {
+          buffer.shift();
+          iterations++;
+        }
+
+        const s0 = buffer[0];
+        const s1 = buffer[1];
+        
+        if (s0.timestamp <= renderTime && s1.timestamp >= renderTime && s1.timestamp !== s0.timestamp) {
+          const t = (renderTime - s0.timestamp) / (s1.timestamp - s0.timestamp);
+          
+          activeUnits.forEach(robot => {
+            const r0 = s0.robots.find(r => r.id === robot.id);
+            const r1 = s1.robots.find(r => r.id === robot.id);
+            if (r0 && r1) {
+              robot.x = lerp(r0.x, r1.x, t);
+              robot.y = lerp(r0.y, r1.y, t);
+              robot.angle = lerp(r0.angle, r1.angle, t); // Might need angle lerp fix for wrap around, but standard lerp is ok for test
+              robot.currentHealth = r1.currentHealth;
+              robot.overload = r1.overload;
+              robot.isDashing = r1.isDashing;
+            }
+          });
+          
+          projectilesRef.current = s1.projectiles.map(p => ({...p}));
+          obstaclesRef.current = s1.obstacles.map(o => ({...o}));
+          particlesRef.current = s1.particles.map(p => ({...p}));
+          floatingTextsRef.current = s1.floatingTexts.map(f => ({...f}));
+          debrisRef.current = s1.debris.map(d => ({...d}));
+          globalRedFlash = s1.globalRedFlash;
+        }
+      } else {
+        // Local simulation fallback
+        timeAccumulator += isSlowMotion ? 0.20 : 1.0;
+        // Cap accumulator to prevent massive catch-up freezes
+        if (timeAccumulator > 10) timeAccumulator = 10;
+
+        let localIterations = 0;
+        while (timeAccumulator >= 1.0 && localIterations < 10) {
+          timeAccumulator -= 1.0;
+          localIterations++;
+        // Shrink map over time (e.g., 60 seconds to shrink)
       const elapsed = (Date.now() - startTimeRef.current) / 1000;
-      const shrinkRate = 3.0;
-
-      const minRadius = 80;
+      const shrinkRate = 0.5; // pixels per second
+      const minRadius = 100;
       const newRadius = Math.max(minRadius, (Math.min(canvas.width, canvas.height) / 2) - (elapsed * shrinkRate));
-      setMapRadius(newRadius);
+      mapRadiusRef.current = newRadius;
 
-      // Daño por INTERVALO de 1 segundo (no por frame) → 5 HP/s manejable
-      const zonaFrameCount = Math.floor(elapsed * 60); // Frame lógico aproximado
-      anyOutsideZoneRef.current = false; // Reset por frame
+      // Apply damage if outside boundary
       activeUnits.forEach(robot => {
         if (robot.currentHealth <= 0) return;
         const dx = robot.x - canvas.width / 2;
         const dy = robot.y - canvas.height / 2;
         const dist = Math.sqrt(dx * dx + dy * dy);
         if (dist > newRadius - robot.radius) {
-          anyOutsideZoneRef.current = true; // Al menos un robot está afuera
-          // Daño solo en frames múltiplos de 60 (~1 vez por segundo)
-          if (zonaFrameCount % 60 === 0) {
-            robot.currentHealth -= 5; // 5 HP por segundo fuera de zona
-          }
-          robot.damageFlashTimer = 5; // Flash visual sí cada frame (para feedback)
+          robot.currentHealth -= 0.5 / 60; // 0.5 HP per frame
+          robot.damageFlashTimer = 5;
         }
       });
-
 
       // Passive Overload Charge and Timers
       activeUnits.forEach(robot => {
@@ -889,126 +1429,152 @@ export default function Arena({ activeUnitsConfig, onLog, onStatsUpdate, onGameO
         if (robot.learningPenaltyTimer && robot.learningPenaltyTimer > 0) {
           robot.learningPenaltyTimer--;
         }
-
-        if (robot.overheatTimer && robot.overheatTimer > 0) robot.overheatTimer--;
-        if (robot.stasisShieldTimer && robot.stasisShieldTimer > 0) robot.stasisShieldTimer--;
-        if (robot.tankRecoilOffset) {
-           robot.tankRecoilOffset.x *= 0.5;
-           robot.tankRecoilOffset.y *= 0.5;
-           if (Math.abs(robot.tankRecoilOffset.x) < 0.1 && Math.abs(robot.tankRecoilOffset.y) < 0.1) {
-              robot.tankRecoilOffset = undefined;
-           }
-        }
-        
-        if (robot.abilityCooldowns) {
-           for (const key of Object.keys(robot.abilityCooldowns)) {
-              const v = robot.abilityCooldowns[key];
-              if (typeof v === 'number' && v > 0) {
-                 robot.abilityCooldowns[key] = v - 1;
-              }
-           }
-        }
       });
 
-      // Temporizador de evaluación de IA (cada 100ms)
-      const now = Date.now();
-      const shouldEvalAI = now - aiEvalTimerRef.current > 100;
-      if (shouldEvalAI) {
-        aiEvalTimerRef.current = now;
-      }
-
-      // ============================================================
-      // ELEMENTOS INTERACTIVOS (VAPOR / DUNAS)
-      // ============================================================
-
-      // Filtrar elementos caducados
-      interactiveElementsRef.current = interactiveElementsRef.current.filter(elem => {
-        if (elem.timer !== undefined) {
-          elem.timer--;
-          return elem.timer > 0;
-        }
-        return true;
-      });
-
-      const elementosInteractivos = interactiveElementsRef.current;
-
-      // Resetear estados derivados del entorno antes de recalcularlos
-      activeUnits.forEach(robot => { robot.isHidden = false; robot.speedModifier = 1.0; });
-
-      elementosInteractivos.forEach(elem => {
+      // Trap Damage
+      trapsRef.current.forEach(trap => {
         activeUnits.forEach(robot => {
           if (robot.currentHealth <= 0) return;
-          const dx = robot.x - elem.x;
-          const dy = robot.y - elem.y;
+          const dx = robot.x - trap.x;
+          const dy = robot.y - trap.y;
           const dist = Math.sqrt(dx * dx + dy * dy);
-
-          if (dist < elem.radius + robot.radius) {
-            if (elem.type === 'vapor') {
-              robot.isHidden = true;
-            } else if (elem.type === 'duna') {
-              robot.speedModifier = 0.7;
-            } else if (elem.type === 'gravity_well') {
-              const pullFactor = 2.0;
-              robot.x -= (dx / dist) * pullFactor;
-              robot.y -= (dy / dist) * pullFactor;
-            } else if (elem.type === 'quantum_shockwave') {
-              if (elem.timer && elem.timer > 8) {
-                const pushFactor = 10;
-                robot.x += (dx / dist) * pushFactor;
-                robot.y += (dy / dist) * pushFactor;
+          if (dist < robot.radius + trap.radius) {
+            robot.currentHealth -= 2 / 60; // 2 HP per second
+            robot.damageFlashTimer = 5;
+            
+            // Evasion learning from traps
+            if ((robot.learningPenaltyTimer || 0) <= 0 && GlobalRNG.random() < 0.05) {
+              const oldEva = robot.evasion;
+              const oldAgg = robot.aggressiveness;
+              robot.evasion = Math.min(1, robot.evasion + 0.02);
+              robot.aggressiveness = Math.max(0, robot.aggressiveness - 0.01);
+              if (robot.evasion !== oldEva || robot.aggressiveness !== oldAgg) {
+                onLog(`[IA] ${robot.name}: Daño por trampa. Evasión +${(robot.evasion - oldEva).toFixed(2)}, Agresividad ${(robot.aggressiveness - oldAgg).toFixed(2)}`, 'learning');
               }
             }
           }
         });
       });
 
-      // ============================================================
-      // ACTUALIZACIÓN CON NAVEGACIÓN TÁCTICA (WAYPOINTS)
-      // ============================================================
-      const waypoints = waypointsRef.current;
+      // Update AI
+      const now = Date.now();
+      const shouldEvalAI = now - aiEvalTimerRef.current > 100;
+      if (shouldEvalAI) {
+        aiEvalTimerRef.current = now;
+        // Global AI Brain evolution and tactics adjustment
+        brainsRef.current.forEach(brain => {
+          brain.analyzePlayerTactics(activeUnits);
+        });
+        
+        // Contagio Doctrinal: Durante el sueño de máquina, las unidades cercanas comparten WL/Ajustes
+        if (!waveManagerRef.current.isWaveActive) {
+           const players = activeUnits.filter(u => u.team === 'player' && u.currentHealth > 0);
+           for (let i=0; i<players.length; i++) {
+              for (let j=i+1; j<players.length; j++) {
+                 const u1 = players[i];
+                 const u2 = players[j];
+                 const dist = Math.hypot(u1.x - u2.x, u1.y - u2.y);
+                 if (dist < 150) { // Radio de contagio
+                    const brain1 = brainsRef.current.get(u1.classId);
+                    const brain2 = brainsRef.current.get(u2.classId);
+                    if (brain1 && brain2) {
+                       // Acercan sus valores de agresividad y evasión lentamente
+                       const diffAgg = brain1.weights.aggressiveness - brain2.weights.aggressiveness;
+                       const diffEva = brain1.weights.evasion - brain2.weights.evasion;
+                       brain1.weights.aggressiveness -= diffAgg * 0.05;
+                       brain2.weights.aggressiveness += diffAgg * 0.05;
+                       brain1.weights.evasion -= diffEva * 0.05;
+                       brain2.weights.evasion += diffEva * 0.05;
+                       
+                       // Comparten "mood" (resonancia emocional)
+                       const mood1 = u1.currentMood || 0;
+                       const mood2 = u2.currentMood || 0;
+                       u1.currentMood = mood1 - (mood1 - mood2) * 0.1;
+                       u2.currentMood = mood2 + (mood1 - mood2) * 0.1;
+                    }
+                 }
+              }
+           }
+        }
+      }
+
+      // Live edit sync
+      syncRobotConfigs();
 
       activeUnits.forEach(robot => {
-        if (robot.currentHealth <= 0) return;
+        updateUnit(robot, activeUnits, currentObstacles, shouldEvalAI, 1/60, currentAutonomous);
 
-        // --- Detección de bloqueo (stuck detection) ---
-        const dx = robot.x - (robot.lastX ?? robot.x);
-        const dy = robot.y - (robot.lastY ?? robot.y);
-        const movPorFrame = Math.sqrt(dx * dx + dy * dy);
-
-        if (movPorFrame < 0.5) {
-          robot.stuckTimer = (robot.stuckTimer ?? 0) + 1;
-        } else {
-          robot.stuckTimer = 0;
+        // --- Synthetic Biology Handlers (Ref-buffered) ---
+        if ((robot as any).shouldSpawnProgeny) {
+          const droneCount = 3;
+          for(let j=0; j<droneCount; j++){
+            const drone = NaturalScience.createProgeny(robot);
+            birthQueueRef.current.push(drone);
+          }
+          (robot as any).shouldSpawnProgeny = false;
         }
-        robot.lastX = robot.x;
-        robot.lastY = robot.y;
 
-        // Si lleva >180 frames (~3s) sin moverse, elige un nuevo waypoint
-        if (robot.stuckTimer && robot.stuckTimer > 180 && waypoints.length > 0) {
-          robot.stuckTimer = 0;
-          // Buscar el waypoint más cercano que no esté bloqueado
-          let mejorWp: { x: number; y: number } | null = null;
-          let menorDist = Infinity;
-          waypoints.forEach((wp, idx) => {
-            const d = Math.hypot(wp.x - robot.x, wp.y - robot.y);
-            if (d < menorDist && idx !== (robot.currentWaypointIdx ?? -1)) {
-              const losResult = checkLineOfSight(robot.x, robot.y, wp.x, wp.y, currentObstacles);
-              if (!losResult.isBlocked) {
-                menorDist = d;
-                mejorWp = wp;
-                robot.currentWaypointIdx = idx;
+        if ((robot as any).requestFusion) {
+          const neighbors = activeUnits.filter(u => u.id !== robot.id && Math.hypot(u.x - robot.x, u.y - robot.y) < 120);
+          if (neighbors.length > 0) {
+            const partner = neighbors[0];
+            const fused = NaturalScience.performFusion(robot, partner);
+            birthQueueRef.current.push(fused);
+            removalQueueRef.current.push(robot.id, partner.id);
+          }
+          (robot as any).requestFusion = false;
+        }
+
+        if ((robot as any).isResonating) {
+           (robot as any).resonanceTimer = ((robot as any).resonanceTimer || 0) - 1;
+           if ((robot as any).resonanceTimer <= 0) (robot as any).isResonating = false;
+        }
+      });
+
+      // Process Births/Removals in Ref
+      if (birthQueueRef.current.length > 0 || removalQueueRef.current.length > 0) {
+        const births = [...birthQueueRef.current];
+        const removals = [...removalQueueRef.current];
+        birthQueueRef.current = [];
+        removalQueueRef.current = [];
+        
+        activeUnitsRef.current = activeUnitsRef.current
+          .filter(u => !removals.includes(u.id))
+          .concat(births);
+      }
+
+      // Apply Radial Forces (Shockwaves / Overloads)
+      activeUnits.forEach(robot => {
+        if ((robot as any).applyRadialForce) {
+          const range = (robot as any).radialForceRange || 150;
+          const strength = (robot as any).radialForceStrength || 5;
+          
+          activeUnits.forEach(other => {
+            if (other.id === robot.id || other.currentHealth <= 0) return;
+            const dx = other.x - robot.x;
+            const dy = other.y - robot.y;
+            const dist = Math.sqrt(dx * dx + dy * dy);
+            
+            if (dist < range && dist > 0) {
+              const force = (1 - dist / range) * strength;
+              other.x += (dx / dist) * force;
+              other.y += (dy / dist) * force;
+              
+              robot.lastKnockbackDealtInWindow = (robot.lastKnockbackDealtInWindow || 0) + force;
+              
+              for (let i = 0; i < 3; i++) {
+                particlesRef.current.push({
+                   x: other.x, y: other.y,
+                   vx: (dx / dist) * force * 0.5 + (Math.random() - 0.5) * 2,
+                   vy: (dy / dist) * force * 0.5 + (Math.random() - 0.5) * 2,
+                   life: 0.8, decay: 0.05, color: robot.color, size: 3
+                });
               }
             }
           });
-          if (mejorWp) {
-            onLog(`[IA] ${robot.name} atascado → redirigiendo a waypoint seguro.`, 'info');
-          }
+          (robot as any).applyRadialForce = false;
         }
-
-        updateUnit(robot, activeUnits, currentObstacles, shouldEvalAI);
       });
-
-
 
       // Resolve Obstacle Collisions for Robots
       currentObstacles.forEach(obs => {
@@ -1020,19 +1586,6 @@ export default function Arena({ activeUnitsConfig, onLog, onStatsUpdate, onGameO
 
       projectilesRef.current.forEach(p => {
         if (!p.active) return;
-        
-        interactiveElementsRef.current.forEach(elem => {
-          if (elem.type === 'gravity_well') {
-            const dx = p.x - elem.x;
-            const dy = p.y - elem.y;
-            const dist = Math.sqrt(dx * dx + dy * dy);
-            if (dist < elem.radius) {
-              p.vx -= (dx / (dist || 1)) * 1.5;
-              p.vy -= (dy / (dist || 1)) * 1.5;
-            }
-          }
-        });
-
         p.x += p.vx;
         p.y += p.vy;
 
@@ -1057,10 +1610,24 @@ export default function Arena({ activeUnitsConfig, onLog, onStatsUpdate, onGameO
 
         // Obstacle check
         if (p.active) {
-          const hitObstacle = currentObstacles.find(obs => 
-            p.x > obs.x && p.x < obs.x + obs.width &&
-            p.y > obs.y && p.y < obs.y + obs.height
-          );
+          const hitObstacle = currentObstacles.find(obs => {
+            if (obs.shape === 'triangle' && obs.vertices) {
+              // Point in polygon check using ray casting or just roughly checking bounding box + line intersects
+              // Ray casting algorithm for point in polygon:
+              let isInside = false;
+              const vertices = obs.vertices;
+              for (let i = 0, j = vertices.length - 1; i < vertices.length; j = i++) {
+                const xi = vertices[i].x, yi = vertices[i].y;
+                const xj = vertices[j].x, yj = vertices[j].y;
+                const intersect = ((yi > p.y) !== (yj > p.y)) && (p.x < (xj - xi) * (p.y - yi) / (yj - yi) + xi);
+                if (intersect) isInside = !isInside;
+              }
+              return isInside;
+            } else {
+              return p.x > obs.x && p.x < obs.x + obs.width &&
+                     p.y > obs.y && p.y < obs.y + obs.height;
+            }
+          });
           if (hitObstacle) {
             p.active = false;
             if (hitObstacle.type === 'silicon' && hitObstacle.hp !== undefined) {
@@ -1071,16 +1638,16 @@ export default function Arena({ activeUnitsConfig, onLog, onStatsUpdate, onGameO
                 // Spawn debris
                 for (let i = 0; i < 5; i++) {
                   debrisRef.current.push({
-                    id: Math.random().toString(),
+                    id: GlobalRNG.random().toString(),
                     x: hitObstacle.x + hitObstacle.width / 2,
                     y: hitObstacle.y + hitObstacle.height / 2,
-                    vx: (Math.random() - 0.5) * 10,
-                    vy: (Math.random() - 0.5) * 10,
-                    size: Math.random() * 10 + 5,
+                    vx: (GlobalRNG.random() - 0.5) * 10,
+                    vy: (GlobalRNG.random() - 0.5) * 10,
+                    size: GlobalRNG.random() * 10 + 5,
                     life: 300, // 5 seconds at 60fps
                     maxLife: 300,
-                    angle: Math.random() * Math.PI * 2,
-                    vAngle: (Math.random() - 0.5) * 0.2,
+                    angle: GlobalRNG.random() * Math.PI * 2,
+                    vAngle: (GlobalRNG.random() - 0.5) * 0.2,
                     color: '#9CA3AF'
                   });
                 }
@@ -1106,73 +1673,101 @@ export default function Arena({ activeUnitsConfig, onLog, onStatsUpdate, onGameO
 
             if (dist < target.radius) {
               if (target.isInvulnerable) {
-                // Rock Shield: Refleja UNA sola vez para evitar bucle infinito.
-                // Si el proyectil ya fue reflejado (bounces >= 1), se destruye.
-                if ((p as any).bounces >= 1) {
-                  p.active = false;
-                  break;
-                }
-                // Reflejar en la dirección correcta (inverso normalizado)
-                const nx = dx / (dist || 1);
-                const ny = dy / (dist || 1);
-                const dot = p.vx * nx + p.vy * ny;
-                p.vx = p.vx - 2 * dot * nx;
-                p.vy = p.vy - 2 * dot * ny;
-                p.ownerId = target.id; // Ahora pertenece al defensor
-                (p as any).bounces = ((p as any).bounces || 0) + 1;
-
-                // === GAME JUICE: Spark de rebote en punto de impacto ===
-                bounceSparkRef.current = { x: p.x, y: p.y, life: 1, maxLife: 1 };
-                // Traza la nueva trayectoria durante ~18 frames (0.3s a 60fps)
-                bounceTrailRef.current = {
-                  x1: p.x, y1: p.y,
-                  x2: p.x + p.vx * 18, y2: p.y + p.vy * 18,
-                  life: 1, maxLife: 1
-                };
-
+                // Rock Shield: Reflect projectile
+                p.vx *= -1;
+                p.vy *= -1;
+                p.ownerId = target.id; // Now it belongs to the defender
+                
                 // Spawn deflect particles
                 for (let i = 0; i < 4; i++) {
                   particlesRef.current.push({
                     x: p.x,
                     y: p.y,
-                    vx: (Math.random() - 0.5) * 5,
-                    vy: (Math.random() - 0.5) * 5,
+                    vx: (GlobalRNG.random() - 0.5) * 5,
+                    vy: (GlobalRNG.random() - 0.5) * 5,
                     life: 1,
-                    decay: Math.random() * 0.05 + 0.05,
+                    decay: GlobalRNG.random() * 0.05 + 0.05,
                     color: '#a8a29e', // Stone color
-                    size: Math.random() * 3 + 2
+                    size: GlobalRNG.random() * 3 + 2
                   });
                 }
                 onLog(`[IA] ${target.name} repele el ataque con Piel de Roca!`, 'combat');
                 break; // Stop checking other targets, but keep projectile active
               }
 
-              if (target.isPhaseShielded) {
-                target.phaseShieldHp = (target.phaseShieldHp || 100) - p.damage;
-                if (target.phaseShieldHp <= 0) {
-                   target.isPhaseShielded = false;
-                   p.damage = -target.phaseShieldHp; // daño restante
-                   target.phaseShieldHp = 0;
-                } else {
-                   p.active = false;
-                   break;
+              hitRobot = true;
+              p.active = false;
+
+              // 3. Efecto Visible: Hive Link -> Compartir Daño (Absorción orgánica)
+              let finalDamage = p.damage;
+              if ((target.hiveCompatibility || 0) > 0.5) {
+                // Buscar aliados cercanos en la misma colmena vibracional
+                const linkedAllies = activeUnits.filter(u => u.team === target.team && u.id !== target.id && (u.hiveCompatibility || 0) > 0.5 && Math.hypot(u.x - target.x, u.y - target.y) < 250 && u.currentHealth > 0);
+                
+                if (linkedAllies.length > 0) {
+                   const bestAlly = linkedAllies.sort((a,b) => Math.hypot(a.x - target.x, a.y - target.y) - Math.hypot(b.x - target.x, b.y - target.y))[0];
+                   
+                   // Repartir 50% del daño a la colmena
+                   const splitDamage = finalDamage * 0.5;
+                   finalDamage -= splitDamage;
+                   
+                   bestAlly.currentHealth -= splitDamage;
+                   bestAlly.damageFlashTimer = 10;
+                   bestAlly.lastDamageTakenInWindow = (bestAlly.lastDamageTakenInWindow || 0) + splitDamage;
+                   
+                   // Chispa visual del vínculo de transferencia
+                   particlesRef.current.push({
+                     x: (target.x + bestAlly.x) / 2,
+                     y: (target.y + bestAlly.y) / 2,
+                     vx: (Math.random() - 0.5),
+                     vy: (Math.random() - 0.5),
+                     life: 0.8,
+                     decay: 0.04,
+                     color: '#fbbf24', // Energía de colmena
+                     size: 5
+                   });
+                   if (GlobalRNG.random() < 0.2) addFloatingText(target.x, target.y - 15, 'HIVE-LINK', '#fbbf24');
                 }
               }
 
-              hitRobot = true;
-              if (!p.pierces) p.active = false;
-              target.currentHealth -= p.damage;
-              target.damageFlashTimer = 20; // Flash for 20 frames
-              
-              loggerRef.current.logEvent({ robotId: target.id, type: 'damage_taken', value: p.damage });
-              if (p.ownerId) {
-                loggerRef.current.logEvent({ robotId: p.ownerId, type: 'damage_dealt', value: p.damage });
-              }
+              target.currentHealth -= finalDamage;
+              target.damageFlashTimer = 20;
 
+              // Audio Impact
+              AudioEcology.playImpact((target.hiveCompatibility || 0) > 0.5, target.trauma || 0);
+
+              // Track impact
+              owner.lastDamageDealtInWindow = (owner.lastDamageDealtInWindow || 0) + p.damage;
+              target.lastDamageTakenInWindow = (target.lastDamageTakenInWindow || 0) + p.damage;
+
+              // Tactical Scribe: Catastrophe detection on death
+              if (target.currentHealth <= 0) {
+                const catastrophe = TacticalScribe.evaluateRecentSequence(
+                  target, 
+                  0, 
+                  target.lastDamageDealtInWindow || 0,
+                  target.lastDamageTakenInWindow || 0,
+                  target.lastKnockbackDealtInWindow || 0,
+                  wave
+                );
+                if (catastrophe) {
+                  onLog(`[DESASTRE] ${target.name} ha perecido tras un fallo crítico: ${catastrophe.name}.`, 'learning');
+                }
+              }
+              
               // Notify AI Brain of hit
               const targetBrain = brainsRef.current.get(target.classId);
               if (targetBrain) {
                 targetBrain.evaluateHit(target.id, p.damage);
+              }
+
+              const ownerBrain = brainsRef.current.get(owner.classId);
+              if (ownerBrain) {
+                const isKill = target.currentHealth <= 0;
+                ownerBrain.evaluateSuccess(owner.id, isKill ? 'kill' : 'damage');
+                if (isKill) {
+                  owner.lastKillsInWindow = (owner.lastKillsInWindow || 0) + 1;
+                }
               }
 
               const damagePercent = p.damage / target.health;
@@ -1190,52 +1785,23 @@ export default function Arena({ activeUnitsConfig, onLog, onStatsUpdate, onGameO
                 particlesRef.current.push({
                   x: p.x,
                   y: p.y,
-                  vx: (Math.random() - 0.5) * 8,
-                  vy: (Math.random() - 0.5) * 8,
+                  vx: (GlobalRNG.random() - 0.5) * 8,
+                  vy: (GlobalRNG.random() - 0.5) * 8,
                   life: 1,
-                  decay: Math.random() * 0.05 + 0.05,
+                  decay: GlobalRNG.random() * 0.05 + 0.05,
                   color: '#ef4444', // Red sparks
-                  size: Math.random() * 3 + 2
+                  size: GlobalRNG.random() * 3 + 2
                 });
               }
 
-              // Combo learning checks + atribución de kill
+              // Combo learning checks
               if (target.currentHealth <= 0) {
-                loggerRef.current.logEvent({ robotId: target.id, type: 'death' });
-                if (p.ownerId) {
-                  loggerRef.current.logEvent({ robotId: p.ownerId, type: 'kill' });
-                }
-                // === FIX: Atribuir kill al atacante correcto ===
-                // Solo quien disparó el proyectil final recibe el learning de eliminación
-                const killerDecider = decidersRef.current.get(owner.classId);
-                if (killerDecider) {
-                  const killerContext = {
-                    hpPercent: owner.currentHealth / owner.health,
-                    incomingProjectiles: 0,
-                    nearestEnemyDist: Math.hypot(owner.x - (target?.x ?? owner.x), owner.y - (target?.y ?? owner.y)),
-                    overheatPercent: 0,
-                    ovrPercent: (owner.overload || 0) / 100,
-                    recentDamageTaken: 0
-                  };
-
-                  killerDecider.evaluateOutcome(owner.id, killerContext, true); // ← Kill confirmado
-
-                  // === GAME JUICE: Texto flotante dorado de eliminación ===
-                  addFloatingText(owner.x, owner.y - 55, '🏆 ELIMINACIÓN', '#FFD700');
-
-                  // === LOG DE APRENDIZAJE: Qué habilidad ganó puntaje ===
-                  const topMetric = killerDecider.getConfidenceMetrics()[0];
-                  if (topMetric) {
-                    const nuevoWeight = killerDecider.weights[topMetric.action] ?? 0;
-                    console.debug(`[LEARN] ${owner.name} +10 reward → ${topMetric.action} weight: ${nuevoWeight.toFixed(2)}`);
-                  }
-                }
+                // target dead
                 if (owner.comboState && !owner.comboState.isFinished) {
                   const ownerBrain = brainsRef.current.get(owner.classId);
                   ownerBrain?.evaluateComboResult(owner, owner.comboState.comboId, 'kill');
                 }
               }
-
 
               if (target.currentHealth / target.health < 0.3) {
                 // target low health, lethal risk
@@ -1280,10 +1846,8 @@ export default function Arena({ activeUnitsConfig, onLog, onStatsUpdate, onGameO
         brainsRef.current.forEach(brain => brain.evaluateEvadedThreat(projId, activeUnits));
       });
 
-      // Cleanup inactive projectiles
-      projectilesRef.current = projectilesRef.current.filter(p => p.active);
-
       // Update Particles
+      if (particlesRef.current.length > 500) particlesRef.current.splice(0, particlesRef.current.length - 500);
       for (let i = particlesRef.current.length - 1; i >= 0; i--) {
         const p = particlesRef.current[i];
         p.x += p.vx;
@@ -1295,6 +1859,7 @@ export default function Arena({ activeUnitsConfig, onLog, onStatsUpdate, onGameO
       }
 
       // Update Floating Texts
+      if (floatingTextsRef.current.length > 30) floatingTextsRef.current.splice(0, floatingTextsRef.current.length - 30);
       for (let i = floatingTextsRef.current.length - 1; i >= 0; i--) {
         const ft = floatingTextsRef.current[i];
         ft.y -= 0.5; // Float upwards
@@ -1305,6 +1870,7 @@ export default function Arena({ activeUnitsConfig, onLog, onStatsUpdate, onGameO
       }
 
       // Update Debris
+      if (debrisRef.current.length > 40) debrisRef.current.splice(0, debrisRef.current.length - 40);
       for (let i = debrisRef.current.length - 1; i >= 0; i--) {
         const d = debrisRef.current[i];
         d.x += d.vx;
@@ -1336,340 +1902,156 @@ export default function Arena({ activeUnitsConfig, onLog, onStatsUpdate, onGameO
         }
       }
 
-      // Draw Background
-      const biome = biomeRef.current;
-      const s = Math.min(1, Math.min(canvas.width, canvas.height) / 600); // Scale factor for rendering
-      const ambientEffect = biome.ambientEffect;
+      // Projectile cleanup and limits
+      if (projectilesRef.current.length > 100) projectilesRef.current.splice(0, projectilesRef.current.length - 100);
+      projectilesRef.current = projectilesRef.current.filter(p => p.active);
+    }
+    } // End of else
 
-      
-      // --- 0. UPDATE AMBIENT EFFECTS ---
+    // Draw Background
+    ctx.fillStyle = currentBiome.backgroundColor;
+      ctx.fillRect(0, 0, canvas.width, canvas.height);
 
-      const ambParticles = ambientParticlesRef.current;
-      
-      // Spawn ambient particles
-      if (ambParticles.length < 100) {
-        if (ambientEffect === 'steam' && Math.random() < 0.2) {
-          ambParticles.push({
-            x: Math.random() * canvas.width,
-            y: canvas.height + 20,
-            vx: -0.5 + Math.random(),
-            vy: -1 - Math.random(),
-            life: 100 + Math.random() * 100,
-            size: 20 + Math.random() * 30,
-            opacity: 0.3
-          });
-        } else if (ambientEffect === 'rain' && Math.random() < 0.8) {
-          ambParticles.push({
-            x: Math.random() * canvas.width * 1.5 - (canvas.width * 0.25),
-            y: -20,
-            vx: Math.cos(rainAngleRef.current * Math.PI / 180) * 15,
-            vy: Math.sin(rainAngleRef.current * Math.PI / 180) * 15, // Falling down
-            life: 80,
-            size: 1 + Math.random() * 2,
-            opacity: 0.4
-          });
-        } else if (ambientEffect === 'sandstorm' && Math.random() < 0.5) {
-          ambParticles.push({
-            x: -20,
-            y: Math.random() * canvas.height,
-            vx: 5 + Math.random() * 8,
-            vy: -0.5 + Math.random(),
-            life: 120,
-            size: 2 + Math.random() * 4,
-            opacity: 0.5
-          });
+      // Draw Biome Patterns
+      ctx.save();
+      if (currentBiome.gridPattern === 'nebula') {
+        const time = Date.now() / 5000;
+        ctx.globalAlpha = 0.1;
+        for (let i = 0; i < 5; i++) {
+          const x = (Math.sin(time + i) * 0.5 + 0.5) * canvas.width;
+          const y = (Math.cos(time * 0.7 + i) * 0.5 + 0.5) * canvas.height;
+          const grad = ctx.createRadialGradient(x, y, 0, x, y, 300);
+          grad.addColorStop(0, '#4f46e5');
+          grad.addColorStop(1, 'transparent');
+          ctx.fillStyle = grad;
+          ctx.fillRect(0, 0, canvas.width, canvas.height);
         }
-      }
-
-      // Update ambient particles
-      for (let i = ambParticles.length - 1; i >= 0; i--) {
-        const p = ambParticles[i];
-        p.x += p.vx;
-        p.y += p.vy;
-        p.life--;
-        if (p.life <= 0) ambParticles.splice(i, 1);
-      }
-
-      // --- 1 & 2. FONDO ESTÁTICO (Offscreen Canvas Cache) ---
-      // Se dibuja UNA sola vez en bgReadyRef. Cada frame solo hace drawImage().
-      if (!bgReadyRef.current || !offscreenBgRef.current ||
-          offscreenBgRef.current.width !== canvas.width ||
-          offscreenBgRef.current.height !== canvas.height) {
-
-        // Crear o redimensionar el canvas offscreen
-        if (!offscreenBgRef.current) {
-          offscreenBgRef.current = document.createElement('canvas');
-        }
-        offscreenBgRef.current.width = canvas.width;
-        offscreenBgRef.current.height = canvas.height;
-
-        const bgCtx = offscreenBgRef.current.getContext('2d')!;
-
-        // --- Suelo base ---
-        bgCtx.fillStyle = biome.floor;
-        bgCtx.fillRect(0, 0, canvas.width, canvas.height);
-
-        // --- Patrón de suelo (grid / tiles / cracks) ---
-        bgCtx.save();
-        bgCtx.strokeStyle = biome.grid;
-        bgCtx.lineWidth = 1;
-        if (biome.floorPattern === 'grid') {
-          bgCtx.globalAlpha = 0.3;
-          const spacing = 50 * s;
-          for (let gx = 0; gx < canvas.width; gx += spacing) {
-            bgCtx.beginPath(); bgCtx.moveTo(gx, 0); bgCtx.lineTo(gx, canvas.height); bgCtx.stroke();
-          }
-          for (let gy = 0; gy < canvas.height; gy += spacing) {
-            bgCtx.beginPath(); bgCtx.moveTo(0, gy); bgCtx.lineTo(canvas.width, gy); bgCtx.stroke();
-          }
-        } else if (biome.floorPattern === 'tiles') {
-          bgCtx.globalAlpha = 0.2;
-          const tsize = 80 * s;
-          bgCtx.setLineDash([5, 5]);
-          for (let tx = 0; tx < canvas.width; tx += tsize) {
-            for (let ty = 0; ty < canvas.height; ty += tsize) {
-              bgCtx.strokeRect(tx, ty, tsize, tsize);
-            }
-          }
-          bgCtx.setLineDash([]);
-        } else if (biome.floorPattern === 'cracks') {
-          bgCtx.globalAlpha = 0.05;
-          // Textura arena/polvo estática (usa seed del mapa para consistencia)
-          const rng = (n: number) => ((Math.sin(n * 9301 + 49297) * 233280) % 1 + 1) % 1;
-          for (let ci = 0; ci < 200; ci++) {
-            bgCtx.fillStyle = ci % 2 === 0 ? '#fff' : '#000';
-            bgCtx.fillRect(rng(ci) * canvas.width, rng(ci + 1000) * canvas.height, 2, 2);
-          }
-        }
-        bgCtx.restore();
-
-        // --- Ground clutter (no colisionante) ---
-        decorationsRef.current.forEach(deco => {
-          bgCtx.save();
-          bgCtx.translate(deco.x, deco.y);
-          bgCtx.rotate(deco.rotation);
-          bgCtx.globalAlpha = deco.opacity;
-          bgCtx.fillStyle = biome.grid;
-          switch(deco.type) {
-            case 'pipe':
-              bgCtx.lineWidth = 4 * s;
-              bgCtx.strokeStyle = biome.wallSide;
-              bgCtx.beginPath(); bgCtx.moveTo(-deco.size, 0); bgCtx.bezierCurveTo(-deco.size, deco.size, deco.size, -deco.size, deco.size, 0); bgCtx.stroke();
-              break;
-            case 'bolt':
-              bgCtx.beginPath(); bgCtx.arc(0, 0, deco.size * 0.3, 0, Math.PI * 2); bgCtx.fill();
-              break;
-            case 'oil_stain':
-              bgCtx.beginPath(); bgCtx.ellipse(0, 0, deco.size, deco.size * 0.6, 0, 0, Math.PI * 2); bgCtx.fill();
-              break;
-            case 'cable':
-              bgCtx.strokeStyle = biome.glow;
-              bgCtx.lineWidth = 1;
-              bgCtx.beginPath(); bgCtx.moveTo(-deco.size, -deco.size); bgCtx.quadraticCurveTo(0, deco.size, deco.size, -deco.size); bgCtx.stroke();
-              break;
-            case 'rock':
-            case 'crack':
-              bgCtx.strokeStyle = biome.grid;
-              if (deco.points) {
-                bgCtx.beginPath();
-                bgCtx.moveTo(deco.points[0].x, deco.points[0].y);
-                for (let j = 1; j < deco.points.length; j++) bgCtx.lineTo(deco.points[j].x, deco.points[j].y);
-                bgCtx.closePath();
-                if (deco.type === 'rock') bgCtx.fill(); else bgCtx.stroke();
-              }
-              break;
-            case 'hologram':
-              bgCtx.fillStyle = biome.glow;
-              bgCtx.globalAlpha = deco.opacity * 0.6; // Estático en offscreen (sin parpadeo)
-              bgCtx.fillRect(-deco.size/2, -deco.size/4, deco.size, deco.size/8);
-              break;
-          }
-          bgCtx.restore();
+      } else if (currentBiome.gridPattern === 'asteroid') {
+        ctx.globalAlpha = 0.05;
+        ctx.fillStyle = '#f59e0b';
+        // Draw static asteroids from ref
+        backgroundObjectsRef.current.asteroids.forEach(ast => {
+          ctx.beginPath();
+          ctx.arc(ast.x, ast.y, ast.r, 0, Math.PI * 2);
+          ctx.fill();
         });
-
-        // --- Viñeta de iluminación (siempre estática) ---
-        const vig = bgCtx.createRadialGradient(
-          canvas.width / 2, canvas.height / 2, 0,
-          canvas.width / 2, canvas.height / 2, Math.max(canvas.width, canvas.height) * 0.9
-        );
-        vig.addColorStop(0, 'rgba(0,0,0,0)');
-        vig.addColorStop(1, 'rgba(0,0,0,0.4)');
-        bgCtx.fillStyle = vig;
-        bgCtx.fillRect(0, 0, canvas.width, canvas.height);
-
-        bgReadyRef.current = true;
+        
+        // Floating debris particles
+        ctx.globalAlpha = 0.2;
+        const timeOffset = Date.now() / 1000;
+        backgroundObjectsRef.current.particles.forEach((p, i) => {
+          const x = (p.x + timeOffset * 20) % canvas.width;
+          const y = (p.y + timeOffset * 10) % canvas.height;
+          ctx.fillRect(x, y, 2, 2);
+        });
+      } else if (currentBiome.gridPattern === 'crystal') {
+        const time = Date.now() / 3000;
+        ctx.globalAlpha = 0.15;
+        ctx.strokeStyle = '#0ea5e9';
+        for (let i = 0; i < 8; i++) {
+          const x = (Math.sin(time * 0.5 + i) * 0.4 + 0.5) * canvas.width;
+          const y = (Math.cos(time * 0.3 + i) * 0.4 + 0.5) * canvas.height;
+          ctx.beginPath();
+          for (let k = 0; k < 6; k++) {
+            const angle = (Math.PI / 3) * k + time;
+            const r = 100;
+            ctx.lineTo(x + Math.cos(angle) * r, y + Math.sin(angle) * r);
+          }
+          ctx.closePath();
+          ctx.stroke();
+        }
+      } else if (currentBiome.gridPattern === 'void') {
+        const time = Date.now() / 2000;
+        ctx.strokeStyle = 'rgba(168, 85, 247, 0.1)';
+        ctx.lineWidth = 2;
+        for (let i = 0; i < 10; i++) {
+          const r = (time * 100 + i * 100) % 1000;
+          ctx.beginPath();
+          ctx.arc(canvas.width / 2, canvas.height / 2, r, 0, Math.PI * 2);
+          ctx.stroke();
+        }
+      } else if (currentBiome.gridPattern === 'cyber') {
+        const time = Date.now() / 50;
+        ctx.strokeStyle = 'rgba(16, 185, 129, 0.05)';
+        ctx.lineWidth = 1;
+        for (let i = 0; i < canvas.width; i += 40) {
+          ctx.beginPath();
+          ctx.moveTo(i, (time + i) % canvas.height);
+          ctx.lineTo(i + 40, (time + i + 40) % canvas.height);
+          ctx.stroke();
+        }
       }
-
-      // Copiar el fondo precalculado al canvas principal (1 sola operación de GPU)
-      ctx.drawImage(offscreenBgRef.current, 0, 0);
+      ctx.restore();
 
       ctx.save(); // Save context before screen shake
 
+      // Apply Screen Shake
+      if (screenShake > 0) {
+        const dx = (GlobalRNG.random() - 0.5) * screenShake;
+        const dy = (GlobalRNG.random() - 0.5) * screenShake;
+        ctx.translate(dx, dy);
+        screenShake *= 0.9; // Decay shake
+        if (screenShake < 0.5) screenShake = 0;
+      }
 
+      // Draw Shrinking Boundary
+      ctx.beginPath();
+      ctx.arc(canvas.width / 2, canvas.height / 2, mapRadiusRef.current, 0, Math.PI * 2);
+      ctx.strokeStyle = 'rgba(239, 68, 68, 0.5)';
+      ctx.lineWidth = 5;
+      ctx.stroke();
+      ctx.fillStyle = 'rgba(239, 68, 68, 0.05)';
+      ctx.fill();
 
-      // --- RENDER ELEMENTOS INTERACTIVOS (VAPOR / DUNAS) ---
-      interactiveElementsRef.current.forEach(elem => {
-        ctx.save();
-        if (elem.type === 'vapor') {
-          // Nube de vapor pulsante
-          const pulso = 0.3 + Math.abs(Math.sin(Date.now() / 600)) * 0.3;
-          const grad = ctx.createRadialGradient(elem.x, elem.y, 0, elem.x, elem.y, elem.radius);
-          grad.addColorStop(0, `rgba(180, 220, 220, ${pulso})`);
-          grad.addColorStop(1, 'rgba(160, 200, 200, 0)');
-          ctx.fillStyle = grad;
-          ctx.beginPath(); ctx.arc(elem.x, elem.y, elem.radius, 0, Math.PI * 2); ctx.fill();
-          // Borde sutil
-          ctx.strokeStyle = 'rgba(200, 240, 240, 0.3)';
-          ctx.lineWidth = 2;
-          ctx.stroke();
-          // Etiqueta
-          ctx.fillStyle = 'rgba(200, 240, 240, 0.6)';
-          ctx.font = `${10 * s}px monospace`;
-          ctx.textAlign = 'center';
-          ctx.fillText('◌ VAPOR', elem.x, elem.y + elem.radius + 12);
-        } else if (elem.type === 'duna') {
-          // Zona de arena con gradiente duna
-          const pulsoDuna = 0.2 + Math.abs(Math.sin(Date.now() / 800)) * 0.15;
-          const gradDuna = ctx.createRadialGradient(elem.x, elem.y, 0, elem.x, elem.y, elem.radius);
-          gradDuna.addColorStop(0, `rgba(194, 154, 80, ${pulsoDuna + 0.1})`);
-          gradDuna.addColorStop(1, 'rgba(194, 154, 80, 0)');
-          ctx.fillStyle = gradDuna;
-          ctx.beginPath(); ctx.arc(elem.x, elem.y, elem.radius, 0, Math.PI * 2); ctx.fill();
-          // Líneas de duna
-          ctx.strokeStyle = 'rgba(220, 180, 100, 0.15)';
-          ctx.lineWidth = 1;
-          for (let r = 20; r < elem.radius; r += 18) {
-            ctx.beginPath(); ctx.arc(elem.x, elem.y, r, 0, Math.PI * 2); ctx.stroke();
-          }
-          ctx.fillStyle = 'rgba(220, 180, 100, 0.5)';
-          ctx.font = `${10 * s}px monospace`;
-          ctx.textAlign = 'center';
-          ctx.fillText('≈ DUNA', elem.x, elem.y + elem.radius + 12);
-        } else if (elem.type === 'gravity_well') {
-          const gradGrav = ctx.createRadialGradient(elem.x, elem.y, 0, elem.x, elem.y, elem.radius);
-          gradGrav.addColorStop(0, 'rgba(0, 0, 0, 0.9)');
-          gradGrav.addColorStop(0.3, 'rgba(139, 92, 246, 0.7)');
-          gradGrav.addColorStop(1, 'rgba(0, 0, 0, 0)');
-          ctx.fillStyle = gradGrav;
-          ctx.beginPath(); ctx.arc(elem.x, elem.y, elem.radius, 0, Math.PI * 2); ctx.fill();
-        } else if (elem.type === 'quantum_shockwave') {
-          const maxRadius = elem.radius;
-          const progress = 1 - ((elem.timer || 1) / 15);
-          const currentRadius = maxRadius * progress;
-          ctx.strokeStyle = `rgba(6, 182, 212, ${1 - progress})`;
-          ctx.lineWidth = 4;
-          ctx.beginPath(); ctx.arc(elem.x, elem.y, currentRadius, 0, Math.PI * 2); ctx.stroke();
-          ctx.fillStyle = `rgba(255, 255, 255, ${(1 - progress) * 0.3})`;
-          ctx.fill();
-        }
-        ctx.restore();
+      // Draw Grid (Subtle)
+      ctx.strokeStyle = '#171717'; 
+      ctx.lineWidth = 1;
+      for (let i = 0; i < canvas.width; i += 50) {
+        ctx.beginPath(); ctx.moveTo(i, 0); ctx.lineTo(i, canvas.height); ctx.stroke();
+      }
+      for (let i = 0; i < canvas.height; i += 50) {
+        ctx.beginPath(); ctx.moveTo(0, i); ctx.lineTo(canvas.width, i); ctx.stroke();
+      }
+
+      // Draw Traps
+      trapsRef.current.forEach(trap => {
+        ctx.beginPath();
+        ctx.arc(trap.x, trap.y, trap.radius, 0, Math.PI * 2);
+        ctx.fillStyle = `rgba(239, 68, 68, ${0.1 + Math.sin(Date.now() / 150) * 0.1})`;
+        ctx.fill();
+        ctx.strokeStyle = 'rgba(239, 68, 68, 0.3)';
+        ctx.lineWidth = 2;
+        ctx.stroke();
       });
 
-
-      // --- 4. RENDER OBSTACLES (STRUCTURAL ASSETS POR visualShape) ---
+      // Draw Obstacles
       currentObstacles.forEach(obs => {
-        const { x, y, width, height } = obs;
-        const depth = Math.min(10, height * 0.3) * s;
-        const shape = obs.visualShape;
-        ctx.save();
+        ctx.fillStyle = obs.type === 'titanium' ? '#374151' : '#4B5563';
+        ctx.strokeStyle = obs.type === 'titanium' ? '#1F2937' : '#374151';
+        ctx.lineWidth = 2;
 
-        // ---- BARRILES (Industrial) ----
-        if (shape === 'barrel') {
-          const cx2 = x + width / 2; const cy2 = y + height / 2;
-          ctx.fillStyle = biome.wallSide;
-          ctx.beginPath(); ctx.ellipse(cx2, cy2 + depth * 1.5, width / 2 * 0.85, height / 2 * 0.35, 0, 0, Math.PI * 2); ctx.fill();
-          ctx.fillStyle = biome.wallTop;
-          ctx.strokeStyle = biome.wallSide; ctx.lineWidth = 2;
-          ctx.beginPath(); ctx.ellipse(cx2, cy2, width / 2 * 0.85, height / 2 * 0.85, 0, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
-          ctx.strokeStyle = 'rgba(0,0,0,0.3)'; ctx.lineWidth = 2;
-          ctx.beginPath(); ctx.ellipse(cx2, cy2 - height * 0.2, width / 2 * 0.75, height / 2 * 0.2, 0, 0, Math.PI * 2); ctx.stroke();
-          ctx.beginPath(); ctx.ellipse(cx2, cy2 + height * 0.2, width / 2 * 0.75, height / 2 * 0.2, 0, 0, Math.PI * 2); ctx.stroke();
-
-        // ---- ROCA ORGÁNICA (Desierto) ----
-        } else if (shape === 'rock') {
-          const drawRock = (ox: number, oy: number, w: number, h: number) => {
-            ctx.beginPath();
-            ctx.moveTo(ox + 5, oy + h * 0.2);
-            ctx.bezierCurveTo(ox + w * 0.2, oy - 6, ox + w * 0.8, oy - 6, ox + w - 5, oy + h * 0.2);
-            ctx.bezierCurveTo(ox + w + 6, oy + h * 0.5, ox + w, oy + h + 4, ox + w * 0.5, oy + h + 2);
-            ctx.bezierCurveTo(ox, oy + h + 4, ox - 6, oy + h * 0.5, ox + 5, oy + h * 0.2);
-            ctx.closePath();
-          };
-          ctx.fillStyle = biome.wallSide; drawRock(x, y + depth, width, height); ctx.fill();
-          ctx.fillStyle = biome.wallTop; drawRock(x, y, width, height); ctx.fill();
-          ctx.fillStyle = 'rgba(255,255,255,0.07)';
-          ctx.beginPath(); ctx.ellipse(x + width * 0.3, y + height * 0.3, width * 0.12, height * 0.08, -0.5, 0, Math.PI * 2); ctx.fill();
-
-        // ---- COLUMNA CYBER (Neón) ----
-        } else if (shape === 'column') {
-          const cx2 = x + width / 2; const cy2 = y + height / 2;
-          ctx.fillStyle = biome.wallSide;
-          ctx.beginPath(); ctx.ellipse(cx2, cy2 + depth, width / 2, height / 2 * 0.4, 0, 0, Math.PI * 2); ctx.fill();
-          ctx.fillRect(x, cy2, width, depth);
-          ctx.fillStyle = biome.wallTop;
-          ctx.strokeStyle = biome.glow; ctx.lineWidth = 1.5;
-          ctx.shadowBlur = 8; ctx.shadowColor = biome.glow;
-          ctx.beginPath(); ctx.ellipse(cx2, cy2, width / 2, height / 2 * 0.4, 0, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
-          ctx.shadowBlur = 0;
-          ctx.globalAlpha = 0.15; ctx.strokeStyle = '#fff'; ctx.lineWidth = 1;
-          for (let ly = y + 4; ly < y + height; ly += 6) {
-            ctx.beginPath(); ctx.moveTo(x + 3, ly); ctx.lineTo(x + width - 3, ly); ctx.stroke();
+        if (obs.shape === 'triangle' && obs.vertices) {
+          ctx.beginPath();
+          ctx.moveTo(obs.vertices[0].x, obs.vertices[0].y);
+          for (let i = 1; i < obs.vertices.length; i++) {
+            ctx.lineTo(obs.vertices[i].x, obs.vertices[i].y);
           }
-
-        // ---- ESCOMBROS / RUBBLE ----
-        } else if (shape === 'rubble') {
-          const piezas = 3 + Math.floor(width / 14);
-          for (let pi = 0; pi < piezas; pi++) {
-            const px2 = x + (pi / piezas) * width + 2;
-            const py2 = y + (pi % 2) * (height * 0.25);
-            const pw = (width / piezas) * 0.8;
-            const ph = height * 0.65 + (pi % 3) * 4;
-            ctx.fillStyle = pi % 2 === 0 ? biome.wallTop : biome.wallSide;
-            ctx.save(); ctx.translate(px2 + pw / 2, py2 + ph / 2);
-            ctx.rotate((pi - piezas / 2) * 0.12); ctx.fillRect(-pw / 2, -ph / 2, pw, ph); ctx.restore();
-          }
-
-        // ---- PANEL METÁLICO (fallback / choke walls / industrial) ----
+          ctx.closePath();
+          ctx.fill();
+          ctx.stroke();
         } else {
-          // Sombra lateral 3D
-          ctx.fillStyle = biome.wallSide; ctx.fillRect(x, y + depth, width, height);
-          ctx.fillStyle = biome.wallTop; ctx.fillRect(x, y, width, height);
-          if (biome.wallType === 'plated') {
-            // Líneas de placa
-            ctx.strokeStyle = 'rgba(0,0,0,0.3)'; ctx.lineWidth = 1;
-            const paso = Math.max(18, width / 3);
-            for (let px2 = x + paso; px2 < x + width; px2 += paso) {
-              ctx.beginPath(); ctx.moveTo(px2, y); ctx.lineTo(px2, y + height); ctx.stroke();
-            }
-            // Remaches en esquinas
-            ctx.fillStyle = 'rgba(0,0,0,0.4)';
-            ([{ bx: x + 4, by: y + 4 }, { bx: x + width - 4, by: y + 4 }, { bx: x + 4, by: y + height - 4 }, { bx: x + width - 4, by: y + height - 4 }]).forEach(b => {
-              ctx.beginPath(); ctx.arc(b.bx, b.by, 2 * s, 0, Math.PI * 2); ctx.fill();
-            });
-          } else if (biome.wallType === 'cyber') {
-            ctx.strokeStyle = biome.glow; ctx.lineWidth = 1; ctx.strokeRect(x, y, width, height);
-            if (Math.random() > 0.05) { ctx.fillStyle = biome.glow; ctx.fillRect(x + 4 * s, y + height * 0.4, width - 8 * s, 3 * s); }
-          } else {
-            // Organic fallback
-            ctx.strokeStyle = biome.wallSide; ctx.lineWidth = 1;
-            ctx.beginPath(); ctx.moveTo(x, y + height * 0.5); ctx.lineTo(x + width, y + height * 0.5); ctx.stroke();
-          }
+          ctx.fillRect(obs.x, obs.y, obs.width, obs.height);
+          ctx.strokeRect(obs.x, obs.y, obs.width, obs.height);
         }
-
-        // Barra de vida (obstáculos destructibles)
+        
         if (obs.type === 'silicon' && obs.hp !== undefined && obs.maxHp !== undefined) {
-          const hpP = Math.max(0, obs.hp / obs.maxHp);
-          ctx.globalAlpha = 1;
-          ctx.fillStyle = 'rgba(0,0,0,0.5)'; ctx.fillRect(obs.x + 2, obs.y + obs.height / 2 - 2, obs.width - 4, 4);
-          ctx.fillStyle = hpP > 0.5 ? '#10B981' : hpP > 0.2 ? '#f59e0b' : '#ef4444';
-          ctx.fillRect(obs.x + 2, obs.y + obs.height / 2 - 2, (obs.width - 4) * hpP, 4);
+          const hpPercent = Math.max(0, obs.hp / obs.maxHp);
+          ctx.fillStyle = 'rgba(0, 0, 0, 0.5)';
+          ctx.fillRect(obs.x + 2, obs.y + obs.height / 2 - 2, obs.width - 4, 4);
+          ctx.fillStyle = '#10B981';
+          ctx.fillRect(obs.x + 2, obs.y + obs.height / 2 - 2, (obs.width - 4) * hpPercent, 4);
         }
-
-        ctx.restore();
       });
-
-
-
 
       // Draw Debris
       debrisRef.current.forEach(d => {
@@ -1684,46 +2066,35 @@ export default function Arena({ activeUnitsConfig, onLog, onStatsUpdate, onGameO
         ctx.restore();
       });
 
-      // --- 5. RENDER PROJECTILES (TACTICAL + BIO-AURA) ---
+      // Draw Projectiles
       projectilesRef.current.forEach(p => {
-        if (!p.active) return;
-        ctx.save();
-        
-        // Adaptive Biome Aura (Glow)
-        ctx.shadowBlur = 15 * s;
-        ctx.shadowColor = biome.glow;
-        ctx.globalAlpha = 0.8;
-        
-        // Projectile Core (Tactical Base Color)
         ctx.fillStyle = p.color;
+        ctx.beginPath();
         
-        const pRadius = (p.radius || 4) * s;
-        
-        if (p.isNova) {
-           renderPlasmaNova(ctx, p);
-        } else if (p.weaponType === 'plasma') {
-          ctx.beginPath();
-          ctx.arc(p.x, p.y, pRadius * 1.2, 0, Math.PI * 2);
+        if (p.weaponType === 'plasma') {
+          ctx.arc(p.x, p.y, 4, 0, Math.PI * 2);
+          ctx.shadowBlur = 12;
+          ctx.shadowColor = p.color;
           ctx.fill();
-          // White core
-          ctx.fillStyle = '#fff';
-          ctx.beginPath(); ctx.arc(p.x, p.y, pRadius * 0.5, 0, Math.PI * 2); ctx.fill();
         } else if (p.weaponType === 'gauss') {
           ctx.save();
           ctx.translate(p.x, p.y);
           ctx.rotate(Math.atan2(p.vy, p.vx));
-          ctx.fillRect(-12 * s, -2 * s, 24 * s, 4 * s);
+          ctx.fillStyle = '#ffffff';
+          ctx.fillRect(-8, -1, 16, 2);
           ctx.restore();
+          ctx.shadowBlur = 5;
+          ctx.shadowColor = p.color;
         } else {
-          // Blaster
-          ctx.beginPath();
-          ctx.arc(p.x, p.y, pRadius, 0, Math.PI * 2);
+          // Blaster or default
+          ctx.arc(p.x, p.y, 2.5, 0, Math.PI * 2);
+          ctx.shadowBlur = 3;
+          ctx.shadowColor = p.color;
           ctx.fill();
         }
         
-        ctx.restore();
+        ctx.shadowBlur = 0;
       });
-
 
       // Draw Particles
       particlesRef.current.forEach(p => {
@@ -1737,38 +2108,51 @@ export default function Arena({ activeUnitsConfig, onLog, onStatsUpdate, onGameO
 
       // Draw Robots
       activeUnits.forEach(robot => {
-        if (robot.currentHealth <= 0) return;
+        // Dibujamos incluso si la vida es <= 0 si están en reparación (para que no desaparezcan)
+        if (robot.currentHealth <= 0 && robot.state !== 'RESPAWNING') return;
 
-        // Draw Reaction Ring (Debug Visual)
+        // Sueño de máquina (Fantasmas/ecos tácticos de simulaciones)
+        const isDowntime = !waveManagerRef.current.isWaveActive;
+        if (isDowntime && robot.team === 'player' && Math.random() < 0.05) {
+            ctx.save();
+            ctx.translate(robot.x + (Math.random()-0.5)*30, robot.y + (Math.random()-0.5)*30);
+            ctx.rotate(robot.angle + (Math.random()-0.5) * Math.PI/2);
+            ctx.globalAlpha = 0.2;
+            ctx.fillStyle = 'rgba(0, 255, 255, 0.05)';
+            ctx.fillRect(-robot.radius, -robot.radius, robot.radius*2, robot.radius*2);
+            ctx.strokeStyle = 'cyan';
+            ctx.lineWidth = 1;
+            ctx.strokeRect(-robot.radius, -robot.radius, robot.radius*2, robot.radius*2);
+            
+            // Phantom movement line
+            ctx.beginPath();
+            ctx.moveTo(0,0);
+            ctx.lineTo((Math.random()-0.5)*50, (Math.random()-0.5)*50);
+            ctx.strokeStyle = 'rgba(0, 255, 255, 0.3)';
+            ctx.setLineDash([2, 5]);
+            ctx.stroke();
+            ctx.restore();
+        }
+
+        // Hide Reaction Ring (Debug Visual) unless selected
+        const isSelected = selectedRobotId === robot.id;
         const brain = brainsRef.current.get(robot.classId);
-        if (brain) {
+        if (brain && isSelected) {
           const panic = brain.weights.panicLevel;
           const r = Math.floor(panic * 255);
           const g = Math.floor((1 - panic) * 255);
           
           ctx.beginPath();
           ctx.arc(robot.x, robot.y, brain.weights.bestDodgeDistance, 0, Math.PI * 2);
-          ctx.strokeStyle = `rgba(${r}, ${g}, 0, 0.3)`;
-          ctx.lineWidth = 2;
-          if (panic > 0.7) ctx.setLineDash([5, 5]); // Dashed if panicking
+          ctx.strokeStyle = `rgba(${r}, ${g}, 0, 0.15)`; // Subtle
+          ctx.lineWidth = 1;
+          if (panic > 0.7) ctx.setLineDash([2, 4]); // Dashed if panicking
           else ctx.setLineDash([]);
           ctx.stroke();
           ctx.setLineDash([]);
         }
 
-        // Draw Line of Sight Debug
-        const losObj = (robot as any)._debugLosObj;
-        if (losObj) {
-          ctx.save();
-          ctx.beginPath();
-          ctx.moveTo(robot.x, robot.y);
-          ctx.lineTo(losObj.x2, losObj.y2);
-          ctx.setLineDash([4, 4]);
-          ctx.lineWidth = 1.5;
-          ctx.strokeStyle = losObj.color || (losObj.isBlocked ? 'rgba(239, 68, 68, 0.8)' : 'rgba(16, 185, 129, 0.8)');
-          ctx.stroke();
-          ctx.restore();
-        }
+        // Removed Line of Sight Debug for a cleaner look
 
         // Decrement flash timer
         if (robot.damageFlashTimer && robot.damageFlashTimer > 0) {
@@ -1778,59 +2162,230 @@ export default function Arena({ activeUnitsConfig, onLog, onStatsUpdate, onGameO
         const isFlashing = robot.damageFlashTimer && robot.damageFlashTimer > 0;
         const flashIntensity = isFlashing ? (robot.damageFlashTimer || 0) / 20 : 0;
 
+        if (isSelected) {
+          ctx.save();
+          // 1. Biological/Neural Halo instead of rigid RTS brackets
+          const glowIntensity = 0.5 + Math.sin(Date.now() / 150) * 0.3;
+          ctx.beginPath();
+          for(let i=0; i<8; i++) {
+             const angle = (i/8) * Math.PI * 2 + (Date.now()/2000);
+             const dist = robot.radius * 2.5 + Math.sin(Date.now() / 200 + i) * 3;
+             const px = robot.x + Math.cos(angle) * dist;
+             const py = robot.y + Math.sin(angle) * dist;
+             if(i===0) ctx.moveTo(px, py);
+             else ctx.lineTo(px, py);
+          }
+          ctx.closePath();
+          ctx.strokeStyle = `rgba(250, 204, 21, ${glowIntensity})`; 
+          ctx.lineWidth = 2;
+          ctx.shadowBlur = 15;
+          ctx.shadowColor = '#facc15';
+          ctx.stroke();
+          
+          // Selection pointer (Biological eye marker above)
+          const bounce = Math.sin(Date.now() / 150) * 6;
+          ctx.beginPath();
+          ctx.ellipse(robot.x, robot.y - robot.radius - 20 + bounce, 4, 8, 0, 0, Math.PI * 2);
+          ctx.fillStyle = '#facc15';
+          ctx.fill();
+          ctx.restore();
+        }
+
+        // Draw Social Bonds (Líneas de Resonancia) - Global Coordinates
+        if (robot.socialMemory) {
+          (Object.values(robot.socialMemory) as SocialBond[]).forEach(bond => {
+            if (bond.trust > 0.4) {
+              const target = activeUnits.find(u => u.id === bond.targetId && u.currentHealth > 0);
+              if (target) {
+                ctx.save();
+                ctx.beginPath();
+                // Organic curved link instead of straight line
+                ctx.moveTo(robot.x, robot.y);
+                const midX = (robot.x + target.x) / 2 + Math.sin(Date.now()/300 + robot.id.charCodeAt(0)) * 20;
+                const midY = (robot.y + target.y) / 2 + Math.cos(Date.now()/300 + target.id.charCodeAt(0)) * 20;
+                ctx.quadraticCurveTo(midX, midY, target.x, target.y);
+                const isHiveNode = (robot.hiveCompatibility || 0) > 0.5 || (target.hiveCompatibility || 0) > 0.5;
+                ctx.strokeStyle = isHiveNode ? `rgba(251, 191, 36, ${bond.trust * 0.5})` : `rgba(45, 212, 191, ${bond.trust * 0.3})`;
+                ctx.lineWidth = 1 + bond.trust * 3;
+                
+                // Animated pulse along the line
+                ctx.setLineDash([4, 12]);
+                ctx.lineDashOffset = -Date.now() / 30;
+                ctx.stroke();
+                ctx.restore();
+              }
+            }
+          });
+        }
+
         // Add glitch/shake effect to the robot model itself when damaged
         let rx = 0;
         let ry = 0;
-        if (isFlashing) {
-          rx = (Math.random() - 0.5) * flashIntensity * 6;
-          ry = (Math.random() - 0.5) * flashIntensity * 6;
+        
+        // Efecto de glitcheo constante si estamos "en resonancia" (fusión de enjambre)
+        const isResonant = (robot.resonanceScore || 0) > 0;
+        
+        // Trauma visual distortion
+        const traumaLevel = robot.trauma || 0;
+        if (traumaLevel > 0.2) {
+           rx += (GlobalRNG.random() - 0.5) * (traumaLevel * 10);
+           ry += (GlobalRNG.random() - 0.5) * (traumaLevel * 10);
+           if (GlobalRNG.random() < traumaLevel * 0.1) {
+              // Occasional severe visual tear
+              ctx.save();
+              ctx.translate(robot.x, robot.y);
+              ctx.rotate(robot.angle);
+              ctx.fillStyle = GlobalRNG.random() > 0.5 ? '#ef4444' : '#000000';
+              ctx.fillRect(-robot.radius, -robot.radius * 2, robot.radius * 2, 4);
+              ctx.restore();
+           }
         }
+
+        // --- COGNITIVE SIGNATURE VISUAL OVERRIDES ---
+        const sig = robot.cognitiveSignature;
+        if (sig === 'BERSERK') {
+          rx += (GlobalRNG.random() - 0.5) * 2;
+          ry += (GlobalRNG.random() - 0.5) * 2;
+        } else if (sig === 'GLITCHED') {
+          if (GlobalRNG.random() < 0.4) {
+            rx += (GlobalRNG.random() - 0.5) * 12;
+            ry += (GlobalRNG.random() - 0.5) * 12;
+          }
+        }
+
+        if (isFlashing) {
+          rx = (GlobalRNG.random() - 0.5) * flashIntensity * 6;
+          ry = (GlobalRNG.random() - 0.5) * flashIntensity * 6;
+        } else if (isResonant) {
+          rx = (GlobalRNG.random() - 0.5) * 3;
+          ry = (GlobalRNG.random() - 0.5) * 3;
+        }
+
+        const isHunting = !!robot.currentTargetId;
+        const patrolWobble = isHunting ? 0 : Math.sin(Date.now() / 400) * 0.15;
 
         ctx.save();
         ctx.translate(robot.x + rx, robot.y + ry);
-        ctx.rotate(robot.angle);
+        ctx.rotate(robot.angle + patrolWobble);
 
-        const baseColor = isFlashing ? '#ffffff' : robot.color;
-        const strokeColor = isFlashing ? '#ef4444' : '#ffffff';
+        // Scale if Boss
+        if (robot.isBoss) {
+            ctx.scale(2.5, 2.5);
+            ctx.shadowBlur = 15;
+            ctx.shadowColor = robot.color;
+        }
+        
+        // Aura de Resonancia (Organismo colectivo)
+        const inHiveMode = isResonant || (robot.hiveCompatibility || 0) > 0.5;
+        if (inHiveMode) {
+           ctx.beginPath();
+           const auraRadius = robot.radius * 1.8 + Math.sin(Date.now() / (100 + robot.id.charCodeAt(0))) * 4;
+           // Amoeba-like aura, instead of perfect circle
+           for(let i=0; i<6; i++) {
+               const a = (i/6) * Math.PI * 2;
+               const dist = auraRadius + Math.sin(Date.now()/200 + i*2)*2;
+               const px = Math.cos(a)*dist;
+               const py = Math.sin(a)*dist;
+               if(i===0) ctx.moveTo(px, py);
+               else ctx.lineTo(px, py);
+           }
+           ctx.closePath();
+           
+           // Softer if just hive compatibility, stronger if actively resonant
+           const alphaFill = isResonant ? 0.08 : 0.03;
+           ctx.fillStyle = `rgba(${robot.team === 'enemy' ? '255,0,0' : '251,191,36'}, ${alphaFill})`;
+           ctx.fill();
+           
+           if (isResonant) {
+               ctx.strokeStyle = `rgba(${robot.team === 'enemy' ? '255,0,0' : '251,191,36'}, 0.2)`;
+               ctx.lineWidth = 1;
+               ctx.setLineDash([1, 8]);
+               ctx.lineDashOffset = Date.now()/100;
+               ctx.stroke();
+               ctx.setLineDash([]);
+           }
+        }
 
-        ctx.shadowBlur = isFlashing ? 20 + (flashIntensity * 10) : 15;
-        ctx.shadowColor = isFlashing ? '#ef4444' : robot.color;
+        const isInactive = robot.state !== 'ACTIVE';
+        const baseColor = isFlashing ? '#ffffff' : (isInactive ? '#4b5563' : robot.color); 
+        const strokeColor = isFlashing ? '#ef4444' : (isInactive ? '#9ca3af' : '#ffffff');
+        
+        ctx.globalAlpha = isInactive ? 0.3 : 1.0; 
+        
+        // Pulsating bio-glow instead of static shadow -> Clean unless hunting or trauma
+        const pulse = isHunting ? (Math.sin(Date.now() / 120) * 5 + 8) : 0;
+        if (traumaLevel > 0) {
+            ctx.shadowBlur = 10 + Math.random() * traumaLevel * 20;
+            ctx.shadowColor = Math.random() > 0.5 ? '#ef4444' : '#000000';
+        } else {
+            ctx.shadowBlur = isFlashing ? 20 + (flashIntensity * 10) : (isInactive ? 0 : pulse);
+            ctx.shadowColor = isFlashing ? '#ef4444' : (isInactive || !isHunting ? 'transparent' : robot.color);
+        }
 
-        // 1. Draw Locomotion (Bottom Layer)
-        ctx.fillStyle = '#4B5563'; // Gray for mechanical parts
+        // 1. Draw Locomotion (Bottom Layer) biological/mechanical fusion
+        ctx.fillStyle = (traumaLevel > 0.5 && Math.random()>0.8) ? '#000' : '#4B5563';
         ctx.strokeStyle = '#1F2937';
         ctx.lineWidth = 1;
         
         if (robot.locomotionType === 'tracks') {
-          ctx.fillRect(-robot.radius, -robot.radius - 4, robot.radius * 2, 6);
-          ctx.strokeRect(-robot.radius, -robot.radius - 4, robot.radius * 2, 6);
-          ctx.fillRect(-robot.radius, robot.radius - 2, robot.radius * 2, 6);
-          ctx.strokeRect(-robot.radius, robot.radius - 2, robot.radius * 2, 6);
+          // Heavy treads
+          ctx.fillRect(-robot.radius, -robot.radius - 4, robot.radius * 2.2, 5);
+          ctx.strokeRect(-robot.radius, -robot.radius - 4, robot.radius * 2.2, 5);
+          ctx.fillRect(-robot.radius, robot.radius - 1, robot.radius * 2.2, 5);
+          ctx.strokeRect(-robot.radius, robot.radius - 1, robot.radius * 2.2, 5);
         } else if (robot.locomotionType === 'thrusters') {
-          ctx.fillRect(-robot.radius - 6, -robot.radius / 2, 8, robot.radius);
-          ctx.strokeRect(-robot.radius - 6, -robot.radius / 2, 8, robot.radius);
-          if (robot.speed > 0 && !robot.isDashing) {
-            ctx.fillStyle = '#F59E0B';
+          // Agil energy jets
+          ctx.beginPath();
+          ctx.moveTo(-robot.radius - 2, 0);
+          ctx.lineTo(-robot.radius - 10, -5);
+          ctx.lineTo(-robot.radius - 10, 5);
+          ctx.closePath();
+          ctx.fill();
+          ctx.stroke();
+          if (getEffectiveSpeed(robot) > 0 && !robot.isDashing) {
+            ctx.fillStyle = '#10b981'; // Bio-energy thrust
             ctx.beginPath();
-            ctx.moveTo(-robot.radius - 6, -robot.radius / 2 + 2);
-            ctx.lineTo(-robot.radius - 16 - Math.random() * 5, 0);
-            ctx.lineTo(-robot.radius - 6, robot.radius / 2 - 2);
+            ctx.moveTo(-robot.radius - 10, -3);
+            ctx.lineTo(-robot.radius - 20 - GlobalRNG.random() * 8, 0);
+            ctx.lineTo(-robot.radius - 10, 3);
             ctx.fill();
           }
         } else if (robot.locomotionType === 'bipedal') {
-          ctx.fillRect(-robot.radius / 2, -robot.radius - 2, robot.radius, 4);
-          ctx.fillRect(-robot.radius / 2, robot.radius - 2, robot.radius, 4);
+          // Insect-like/bipedal legs
+          ctx.beginPath();
+          ctx.moveTo(-2, -robot.radius);
+          ctx.lineTo(-8, -robot.radius - 6);
+          ctx.lineTo(-2, -robot.radius - 8);
+          ctx.moveTo(-2, robot.radius);
+          ctx.lineTo(-8, robot.radius + 6);
+          ctx.lineTo(-2, robot.radius + 8);
+          ctx.stroke();
         }
 
-        // 2. Draw Chassis (Middle Layer)
-        ctx.fillStyle = robot.isInvulnerable ? '#a8a29e' : baseColor; // Stone color if invulnerable
-        ctx.strokeStyle = robot.isInvulnerable ? '#78716c' : strokeColor;
-        ctx.lineWidth = isFlashing ? 4 : (robot.isInvulnerable ? 3 : 2);
+        // 2. Draw Chassis (Middle Layer) - STRONG SILHOUETTES
+        const teamThemeColor = robot.team === 'player' ? '#22d3ee' : '#f87171';
+        let outlineColor = isHunting ? (robot.team === 'player' ? '#ffffff' : '#ff0000') : (robot.team === 'player' ? teamThemeColor : strokeColor);
+        
+        // If traumatized, outline glitches
+        if (traumaLevel > 0.2 && Math.random() < traumaLevel) {
+            outlineColor = '#ff0055';
+        }
+
+        ctx.fillStyle = robot.isInvulnerable ? '#a8a29e' : (robot.team === 'player' ? baseColor : robot.color); 
+        ctx.strokeStyle = robot.isInvulnerable ? '#78716c' : outlineColor;
+        ctx.lineWidth = isFlashing ? 4 : (robot.isInvulnerable ? 3 : (isHunting ? 3 : 2));
+
+        // Let's remove the predictive hunting line as it's too geometry/debug heavy.
+        
+        // Core glow for player units
+        if (robot.team === 'player' && robot.state === 'ACTIVE') {
+          ctx.shadowBlur = 10;
+          ctx.shadowColor = teamThemeColor;
+        }
 
         let bobOffset = 0;
-        // Approximation of movement check: if speed > 0 and not dashing
         if (robot.locomotionType === 'bipedal' && !robot.isInvulnerable) {
-          bobOffset = Math.sin(Date.now() / 100) * 2;
+          bobOffset = Math.sin(Date.now() / 150 + robot.id.charCodeAt(0)) * 2;
         }
 
         ctx.save();
@@ -1838,27 +2393,116 @@ export default function Arena({ activeUnitsConfig, onLog, onStatsUpdate, onGameO
 
         ctx.beginPath();
         if (robot.chassisType === 'light') {
-          ctx.arc(0, 0, robot.radius, 0, Math.PI * 2);
+          // SLEEK DART / TRIANGLE for light/agile units
+          ctx.moveTo(robot.radius * 1.5, 0); // Point forward
+          ctx.lineTo(-robot.radius * 0.8, -robot.radius * 1.2);
+          ctx.lineTo(-robot.radius * 0.4, 0);
+          ctx.lineTo(-robot.radius * 0.8, robot.radius * 1.2);
+          ctx.closePath();
         } else if (robot.chassisType === 'heavy') {
-          const size = robot.radius * 2;
-          ctx.roundRect(-robot.radius, -robot.radius, size, size, 4);
-        } else {
+          // MASSIVE HEXAGON for tanks
           for (let i = 0; i < 6; i++) {
             const angle = (Math.PI / 3) * i;
-            const px = Math.cos(angle) * robot.radius * 1.2;
-            const py = Math.sin(angle) * robot.radius * 1.2;
+            const px = Math.cos(angle) * robot.radius * 1.4;
+            const py = Math.sin(angle) * robot.radius * 1.4;
             if (i === 0) ctx.moveTo(px, py);
             else ctx.lineTo(px, py);
           }
+          ctx.closePath();
+        } else {
+          // OCTAGON / ROTATED SQUARE for standard/balanced units
+          ctx.moveTo(robot.radius, 0);
+          ctx.lineTo(robot.radius * 0.5, robot.radius * 0.8);
+          ctx.lineTo(-robot.radius * 0.5, robot.radius * 0.8);
+          ctx.lineTo(-robot.radius, 0);
+          ctx.lineTo(-robot.radius * 0.5, -robot.radius * 0.8);
+          ctx.lineTo(robot.radius * 0.5, -robot.radius * 0.8);
           ctx.closePath();
         }
         ctx.fill();
         ctx.stroke();
 
+        // 3. Signature Specific Overlays
+        if (sig === 'PARASITE') {
+           // Spider/Parasite legs reaching out
+           ctx.strokeStyle = '#a855f7'; // Purple
+           ctx.lineWidth = 1.5;
+           ctx.beginPath();
+           for(let i=0; i<8; i++) {
+              const angle = (i/8) * Math.PI * 2;
+              const legWobble = Math.sin(Date.now()/50 + i) * 3;
+              ctx.moveTo(0,0);
+              ctx.lineTo(Math.cos(angle)* (robot.radius + 6 + legWobble), Math.sin(angle)*(robot.radius + 6 + legWobble));
+           }
+           ctx.stroke();
+        } else if (sig === 'COLLECTIVE' || (robot.hiveCompatibility || 0) > 0.5) {
+           // Pulsing neural core
+           ctx.fillStyle = '#facc15';
+           ctx.beginPath();
+           ctx.arc(0, 0, (robot.radius * 0.4) + Math.sin(Date.now()/150)*2, 0, Math.PI * 2);
+           ctx.fill();
+        } else if (sig === 'BERSERK') {
+          // Jagged maw/spikes
+          ctx.beginPath();
+          ctx.moveTo(robot.radius * 0.8, -robot.radius * 0.5);
+          ctx.lineTo(robot.radius * 1.5, -robot.radius * 0.8);
+          ctx.lineTo(robot.radius, 0);
+          ctx.lineTo(robot.radius * 1.5, robot.radius * 0.8);
+          ctx.lineTo(robot.radius * 0.8, robot.radius * 0.5);
+          ctx.fillStyle = '#ef4444';
+          ctx.fill();
+        } else if (sig === 'GLITCHED') {
+          if (GlobalRNG.random() < 0.2) {
+            ctx.fillStyle = GlobalRNG.random() < 0.5 ? '#f472b6' : '#60a5fa';
+            ctx.fillRect((GlobalRNG.random() - 0.5) * 30, (GlobalRNG.random() - 0.5) * 30, 6, 2);
+          }
+        }
+
+        // 4. Modulos de Comportamiento Integrados orgánicamente
+        // En vez de orbitar simétricamente, se ven como "nódulos/quistes" fusionados al chasis
+        if (robot.behaviors && robot.behaviors.length > 0) {
+          robot.behaviors.forEach((b, i) => {
+            const nodeAngle = (i * Math.PI * 2 / robot.behaviors!.length) - Math.PI/4;
+            const dist = robot.radius * 0.7;
+            const bx = Math.cos(nodeAngle) * dist;
+            const by = Math.sin(nodeAngle) * dist;
+
+            ctx.save();
+            ctx.translate(bx, by);
+            ctx.beginPath();
+            const color = b.type === 'MELEE' ? '#ef4444' : 
+                           b.type === 'SUPPORT' ? '#10b981' : 
+                           b.type === 'SUMMONER' ? '#3b82f6' : 
+                           b.type === 'PARASITE' ? '#a855f7' : '#fbbf24';
+            
+            ctx.fillStyle = color;
+            ctx.arc(0, 0, 2.5, 0, Math.PI * 2);
+            ctx.shadowBlur = 5;
+            ctx.shadowColor = color;
+            ctx.fill();
+            ctx.restore();
+          });
+        }
+
+        // Infection Visuals (Entropy/Trauma overlay)
+        if ((robot.currentEntropy || 0) > 0.4 || traumaLevel > 0.4) {
+           ctx.save();
+           ctx.globalAlpha = Math.max(robot.currentEntropy || 0, traumaLevel);
+           ctx.strokeStyle = traumaLevel > 0.4 ? '#ef4444' : '#a855f7'; // Red for trauma, purple for entropy
+           ctx.lineWidth = 1;
+           ctx.beginPath();
+           // Draw fractured web over the unit
+           ctx.moveTo(-robot.radius, Math.random()*robot.radius);
+           ctx.lineTo(robot.radius*Math.random(), -robot.radius);
+           ctx.lineTo(robot.radius, Math.random()*robot.radius);
+           ctx.stroke();
+           ctx.restore();
+        }
+
         // Draw rock texture if invulnerable
         if (robot.isInvulnerable) {
           ctx.strokeStyle = '#57534e';
-          ctx.lineWidth = 1;
+          ctx.lineWidth = 1.5;
           ctx.beginPath();
           ctx.moveTo(-robot.radius * 0.5, -robot.radius * 0.5);
           ctx.lineTo(robot.radius * 0.2, -robot.radius * 0.8);
@@ -1867,293 +2511,120 @@ export default function Arena({ activeUnitsConfig, onLog, onStatsUpdate, onGameO
           ctx.stroke();
         }
 
-        // Draw damage cracks if flashing heavily
-        if (isFlashing && flashIntensity > 0.5) {
-          ctx.strokeStyle = '#000000';
-          ctx.lineWidth = 2;
-          ctx.beginPath();
-          ctx.moveTo(0, 0);
-          ctx.lineTo(robot.radius * 0.8, robot.radius * 0.5);
-          ctx.moveTo(0, 0);
-          ctx.lineTo(-robot.radius * 0.6, robot.radius * 0.7);
-          ctx.stroke();
-        }
-        renderShieldDome(ctx, robot);
+        ctx.restore(); // Restores from the bobOffset save
 
-        if (robot.isPhaseShielded) {
-          ctx.save();
-          ctx.beginPath();
-          for (let i = 0; i < 6; i++) {
-            const angle = (Math.PI / 3) * i;
-            const px = Math.cos(angle) * (robot.radius + 10);
-            const py = Math.sin(angle) * (robot.radius + 10);
-            if (i === 0) ctx.moveTo(px, py);
-            else ctx.lineTo(px, py);
-          }
-          ctx.closePath();
-          ctx.strokeStyle = `rgba(236, 72, 153, ${(robot.phaseShieldTimer || 100) / 150})`; // Pink
-          ctx.lineWidth = 2;
-          ctx.stroke();
-          ctx.fillStyle = `rgba(236, 72, 153, 0.2)`;
-          ctx.fill();
-          ctx.restore();
-        }
-
-        ctx.restore();
-
-        // 3. Draw Weapon (Top Layer)
-        ctx.save();
-        renderTankRecoil(ctx, robot);
-        
-        ctx.fillStyle = isFlashing ? '#ef4444' : '#d1d5db';
-        renderOverheat(ctx, robot);
+        // 3. Draw Weapon (Top Layer) - Integrated into body better
+        ctx.fillStyle = isFlashing ? '#ffffff' : '#d1d5db';
+        if (traumaLevel > 0.5 && Math.random()>0.8) ctx.fillStyle = '#000'; // Glitching weapon
         
         if (robot.weaponType === 'blaster') {
-          ctx.fillRect(robot.radius - 2, -4, 10, 3);
-          ctx.fillRect(robot.radius - 2, 1, 10, 3);
+          ctx.fillRect(robot.radius * 0.8, -3, 8, 2);
+          ctx.fillRect(robot.radius * 0.8, 1, 8, 2);
         } else if (robot.weaponType === 'plasma') {
-          ctx.fillRect(robot.radius - 4, -5, 8, 10);
+          // Short wide nozzle
+          ctx.fillRect(robot.radius * 0.5, -4, 6, 8);
           ctx.fillStyle = '#3B82F6';
-          ctx.fillRect(robot.radius, -3, 6, 6);
+          ctx.fillRect(robot.radius * 0.5 + 2, -2, 6, 4);
         } else if (robot.weaponType === 'gauss') {
-          ctx.fillRect(robot.radius - 2, -2, 16, 4);
+          // Long sniper barrel
+          ctx.fillRect(robot.radius * 0.4, -1.5, 20, 3);
         } else {
-          ctx.fillRect(0, -3, robot.radius + 12, 6);
+          ctx.fillRect(robot.radius * 0.5, -2, 10, 4);
         }
 
         ctx.shadowBlur = 0;
-        ctx.restore();
-        
-        renderDashTrail(ctx, robot, particlesRef.current);
+        ctx.restore(); // Restores from the robot translate/rotate save at 1486
 
-        ctx.restore(); // Finalize model translation
-
-        // Health bar (Floating above robot)
-        const hpPercent = Math.max(0, robot.currentHealth / robot.health);
-        ctx.fillStyle = 'rgba(239, 68, 68, 0.5)';
-        ctx.fillRect(robot.x - 20, robot.y - robot.radius - 20, 40, 4);
-        ctx.fillStyle = '#22c55e';
-        ctx.fillRect(robot.x - 20, robot.y - robot.radius - 20, 40 * hpPercent, 4);
-
-        // OVR bar
-        const ovrPercent = Math.max(0, (robot.overload || 0) / 100);
-        ctx.fillStyle = 'rgba(168, 85, 247, 0.3)'; // Purple background
-        ctx.fillRect(robot.x - 20, robot.y - robot.radius - 14, 40, 3);
-        ctx.fillStyle = '#a855f7'; // Purple foreground
-        ctx.fillRect(robot.x - 20, robot.y - robot.radius - 14, 40 * ovrPercent, 3);
-
-        // Cooldown HUD for equipped parts
-        let hudY = robot.y - robot.radius - 8;
-        let hudX = robot.x - 12; // Center 3 blocks (8px each + 2px gap = 28px width total. Target X: -14)
-        if (robot.parts && robot.robotAbilities) {
-          const partsList = [robot.parts.system, robot.parts.weapon, robot.parts.movement];
-          partsList.forEach((pid) => {
-            if (!pid) return;
-            const partInfo = PARTS_DB[pid];
-            if (partInfo && partInfo.activeAbility) {
-               const ability = partInfo.activeAbility;
-               const cd = (robot.abilityCooldowns || {})[ability.id] || 0;
-               const cost = ability.ovrCost || 0;
-               
-               // Box 8x8
-               ctx.beginPath();
-               ctx.rect(hudX, hudY, 8, 8);
-               
-               if (cd > 0) {
-                 // Cooldown active -> Gray
-                 ctx.fillStyle = '#4b5563';
-                 ctx.fill();
-               } else if ((robot.overload || 0) < cost) {
-                 // Blink Red -> Not enough OVR
-                 ctx.fillStyle = (Date.now() % 500 < 250) ? '#ef4444' : '#7f1d1d';
-                 ctx.fill();
-               } else {
-                 // Ready -> Bright indicator (based on type)
-                 ctx.fillStyle = ability.type === 'ACTIVE' ? '#10b981' : '#3b82f6'; // Green for active, Blue for passive
-                 ctx.fill();
-               }
-               ctx.strokeStyle = '#111827';
-               ctx.lineWidth = 1;
-               ctx.stroke();
-               
-               hudX += 10; // next box
-            }
-          });
+        // Draw selection name/label above the robot
+        if (robot.team === 'player' || isSelected) {
+           ctx.save();
+           
+           let prefixes = [];
+           if (robot.trauma && robot.trauma > 2) prefixes.push('TRM');
+           if ((robot.evasion && robot.evasion >= 1.0) || (robot.aggressiveness && robot.aggressiveness >= 1.0)) prefixes.push('VET');
+           
+           const prefixStr = prefixes.length > 0 ? `[${prefixes.join('|')}] ` : '';
+           const nameText = prefixStr + robot.name.toUpperCase();
+           
+           ctx.font = `bold ${isSelected ? '11px' : '9px'} font-mono`;
+           const textWidth = ctx.measureText(nameText).width;
+           
+           // Background for name
+           ctx.fillStyle = 'rgba(0,0,0,0.6)';
+           ctx.fillRect(robot.x - textWidth/2 - 4, robot.y - robot.radius - 40, textWidth + 8, 14);
+           
+           ctx.textAlign = 'center';
+           ctx.fillStyle = isSelected ? '#facc15' : 'rgba(255,255,255,0.9)';
+           if (prefixes.includes('TRM')) ctx.fillStyle = '#f87171'; // red-400
+           if (prefixes.includes('VET')) ctx.fillStyle = '#fde047'; // yellow-300
+           
+           ctx.fillText(nameText, robot.x, robot.y - robot.radius - 29);
+           ctx.restore();
         }
 
-        // (Debug label removed — ability probabilities no longer rendered over units)
+        // Health bar (Floating above robot)
+        const hpPercent = Math.max(0, robot.currentHealth / getEffectiveHealthMax(robot));
+        const barWidth = robot.team === 'player' ? 50 : 40;
+        const barHeight = robot.team === 'player' ? 5 : 4;
+        
+        ctx.fillStyle = 'rgba(239, 68, 68, 0.3)'; // Dark red background
+        ctx.fillRect(robot.x - barWidth/2, robot.y - robot.radius - 20, barWidth, barHeight);
+        
+        ctx.fillStyle = robot.team === 'player' ? '#22d3ee' : '#ef4444'; // Cyan for player, Red for enemy
+        ctx.fillRect(robot.x - barWidth/2, robot.y - robot.radius - 20, barWidth * hpPercent, barHeight);
+
+        // Tactical Line for selected unit
+        if (isSelected && robot.currentTargetId) {
+          const target = activeUnits.find(u => u.id === robot.currentTargetId && u.currentHealth > 0);
+          if (target) {
+            ctx.save();
+            ctx.beginPath();
+            ctx.moveTo(robot.x, robot.y);
+            ctx.lineTo(target.x, target.y);
+            ctx.strokeStyle = 'rgba(250, 204, 21, 0.3)';
+            ctx.lineWidth = 1;
+            ctx.setLineDash([5, 5]);
+            ctx.stroke();
+            
+            // Draw a small "Target" label at the target
+            ctx.font = 'bold 8px font-mono';
+            ctx.fillStyle = '#facc15';
+            ctx.fillText('TARGET ACQUIRED', target.x, target.y - target.radius - 10);
+            ctx.restore();
+          }
+        }
+
+        // Selection Pulse/Ping -> Biological Expansion
+        if (isSelected) {
+          const pulse = (Date.now() % 1500) / 1500;
+          ctx.beginPath();
+          const pRadius = robot.radius * (1.5 + pulse * 2);
+          for(let i=0; i<8; i++) {
+             const angle = (i/8) * Math.PI * 2;
+             const px = robot.x + Math.cos(angle) * (pRadius + Math.sin(pulse*10 + i)*2);
+             const py = robot.y + Math.sin(angle) * (pRadius + Math.cos(pulse*10 + i)*2);
+             if(i===0) ctx.moveTo(px, py);
+             else ctx.lineTo(px, py);
+          }
+          ctx.closePath();
+          ctx.strokeStyle = `rgba(250, 204, 21, ${(1 - pulse) * 0.4})`;
+          ctx.lineWidth = 1;
+          ctx.stroke();
+        }
+
+        // OVR bar (Only for players)
+        if (robot.team === 'player') {
+          const ovrPercent = Math.max(0, (robot.overload || 0) / 100);
+          ctx.fillStyle = 'rgba(168, 85, 247, 0.3)'; // Purple background
+          ctx.fillRect(robot.x - barWidth/2, robot.y - robot.radius - 14, barWidth, 3);
+          ctx.fillStyle = '#a855f7'; // Purple foreground
+          ctx.fillRect(robot.x - barWidth/2, robot.y - robot.radius - 14, barWidth * ovrPercent, 3);
+        }
       });
 
       ctx.restore(); // Restore from screen shake
 
-      // Draw Panel & Throttled Diagnostic logic
-      const diagnosticNow = Date.now();
-      if (diagnosticNow - diagnoseThrottleRef.current > 200) {
-         diagnoseThrottleRef.current = diagnosticNow;
-         activeUnits.forEach(robot => {
-           const debugInfo = (robot as any)._decisionDebug;
-           if (debugInfo) {
-              diagnosticCacheRef.current.set(robot.id, [
-                 `[${robot.name}] AI Diagnostic`,
-                 `Mejor Habilidad: ${debugInfo.bestAbilityName.replace('combo_','')}`,
-                 `Score: ${debugInfo.score.toFixed(2)} (Thr: ${debugInfo.threshold})`,
-                 `Razón: ${debugInfo.reason}`
-              ]);
-           }
-         });
-      }
-
-      ctx.save();
-      let panelY = 20;
-      ctx.font = '11px monospace';
-      ctx.textAlign = 'left';
-      diagnosticCacheRef.current.forEach((lines, rid) => {
-         const isActive = activeUnits.find(u => u.id === rid && u.currentHealth > 0);
-         if (!isActive) return;
-         ctx.fillStyle = 'rgba(0, 0, 0, 0.7)';
-         ctx.fillRect(10, panelY - 12, 300, lines.length * 14 + 10);
-         ctx.fillStyle = '#10B981'; // Green text
-         lines.forEach((line, idx) => {
-           ctx.fillText(line, 15, panelY + (idx * 14));
-         });
-         panelY += lines.length * 14 + 15;
-      });
-      ctx.restore();
-
-      // ═══════════════════════════════════════════════════════════════
-      // GAME JUICE: Efectos visuales de feedback (encima de todo)
-      // ═══════════════════════════════════════════════════════════════
-
-      // --- GJ1: ZONA DE CONTENCIÓN — Círculo punteado rojo ─────────────
-      ctx.save();
-      const cx = canvas.width / 2;
-      const cy = canvas.height / 2;
-      ctx.beginPath();
-      ctx.arc(cx, cy, newRadius, 0, Math.PI * 2);
-      // Pulso lento: alpha oscila entre 0.5 y 0.9
-      const zonaPulso = 0.5 + Math.abs(Math.sin(Date.now() / 1200)) * 0.4;
-      ctx.strokeStyle = `rgba(239, 68, 68, ${zonaPulso.toFixed(2)})`;
-      ctx.lineWidth = 2.5;
-      ctx.setLineDash([12, 8]);
-      ctx.lineDashOffset = -(Date.now() / 60) % 20; // Marching ants lento
-      ctx.stroke();
-      ctx.setLineDash([]);
-      ctx.restore();
-
-      // --- GJ1b: Flash de borde rojo cuando hay robot fuera de zona ────
-      if (anyOutsideZoneRef.current) {
-        const ahoraFlash = Date.now();
-        // Throttle a ~2 veces por segundo (cada 500ms cambia de estado)
-        const flashActivo = Math.floor(ahoraFlash / 500) % 2 === 0;
-        if (flashActivo) {
-          ctx.save();
-          // Gradiente radial desde los bordes hacia el centro (vignette roja)
-          const gradBorde = ctx.createRadialGradient(cx, cy, newRadius * 0.75, cx, cy, Math.max(canvas.width, canvas.height));
-          gradBorde.addColorStop(0, 'rgba(239, 68, 68, 0)');
-          gradBorde.addColorStop(1, 'rgba(239, 68, 68, 0.15)');
-          ctx.fillStyle = gradBorde;
-          ctx.fillRect(0, 0, canvas.width, canvas.height);
-          ctx.restore();
-        }
-      }
-
-      // --- GJ2: FRUSTRACIÓN — Ícono sobre robots atascados ─────────────
-      activeUnits.forEach(robot => {
-        if (robot.currentHealth <= 0) return;
-        const frustración = robot.frustration || 0;
-        if (frustración > 15) {
-          ctx.save();
-          // Fade in/out sutil
-          const iconAlpha = Math.min(1, (frustración - 15) / 10) * (0.7 + Math.abs(Math.sin(Date.now() / 300)) * 0.3);
-          ctx.globalAlpha = iconAlpha;
-          ctx.font = `${14 * s}px serif`;
-          ctx.textAlign = 'center';
-          ctx.fillStyle = '#FFF';
-          ctx.shadowColor = '#000';
-          ctx.shadowBlur = 4;
-          // Posición: encima de la cabeza, flotando ligeramente
-          const iconY = robot.y - robot.radius - 20 - Math.sin(Date.now() / 400) * 3;
-          ctx.fillText('🔄', robot.x, iconY);
-          ctx.restore();
-        }
-      });
-
-      // --- GJ2b: DEBUG — Línea verde al waypoint objetivo ─────────────
-      // (Solo visible si DEBUG_MODE está activo via query param)
-      if (typeof window !== 'undefined' && new URLSearchParams(window.location.search).has('debug')) {
-        activeUnits.forEach(robot => {
-          if (robot.currentHealth <= 0) return;
-          const wpIdx = robot.currentWaypointIdx;
-          if (wpIdx !== undefined && waypointsRef.current[wpIdx]) {
-            const wp = waypointsRef.current[wpIdx];
-            ctx.save();
-            ctx.beginPath();
-            ctx.moveTo(robot.x, robot.y);
-            ctx.lineTo(wp.x, wp.y);
-            ctx.strokeStyle = 'rgba(34, 197, 94, 0.4)'; // Verde tenue
-            ctx.lineWidth = 1;
-            ctx.setLineDash([4, 4]);
-            ctx.stroke();
-            ctx.setLineDash([]);
-            ctx.beginPath();
-            ctx.arc(wp.x, wp.y, 5, 0, Math.PI * 2);
-            ctx.fillStyle = 'rgba(34, 197, 94, 0.6)';
-            ctx.fill();
-            ctx.restore();
-          }
-        });
-      }
-
-      // --- GJ3: REBOTE DE PROYECTIL — Spark + Trail ─────────────────────
-      if (bounceSparkRef.current) {
-        const spark = bounceSparkRef.current;
-        spark.life -= 0.06; // Dura ~16 frames (0.27s a 60fps)
-        if (spark.life > 0) {
-          ctx.save();
-          const sparkAlpha = spark.life;
-          const sparkRadius = (1 - spark.life) * 22 + 4; // Se expande al aparecer
-          // Halo blanco exterior
-          ctx.beginPath();
-          ctx.arc(spark.x, spark.y, sparkRadius, 0, Math.PI * 2);
-          ctx.strokeStyle = `rgba(255, 255, 255, ${(sparkAlpha * 0.6).toFixed(2)})`;
-          ctx.lineWidth = 2;
-          ctx.stroke();
-          // Núcleo brillante
-          ctx.beginPath();
-          ctx.arc(spark.x, spark.y, sparkRadius * 0.4, 0, Math.PI * 2);
-          ctx.fillStyle = `rgba(255, 255, 200, ${sparkAlpha.toFixed(2)})`;
-          ctx.shadowBlur = 12;
-          ctx.shadowColor = '#FFF';
-          ctx.fill();
-          ctx.restore();
-        } else {
-          bounceSparkRef.current = null;
-        }
-      }
-
-      if (bounceTrailRef.current) {
-        const trail = bounceTrailRef.current;
-        trail.life -= 0.05; // Dura ~20 frames (0.33s)
-        if (trail.life > 0) {
-          ctx.save();
-          ctx.beginPath();
-          ctx.moveTo(trail.x1, trail.y1);
-          ctx.lineTo(trail.x2, trail.y2);
-          ctx.strokeStyle = `rgba(255, 255, 255, ${(trail.life * 0.5).toFixed(2)})`;
-          ctx.lineWidth = 1.5;
-          ctx.setLineDash([5, 4]);
-          ctx.stroke();
-          ctx.setLineDash([]);
-          ctx.restore();
-        } else {
-          bounceTrailRef.current = null;
-        }
-      }
-
-      // ═══════════════════════════════════════════════════════════════
-
       // Draw Floating Texts
-
       floatingTextsRef.current.forEach(ft => {
         ctx.save();
         ctx.globalAlpha = ft.life;
@@ -2173,35 +2644,29 @@ export default function Arena({ activeUnitsConfig, onLog, onStatsUpdate, onGameO
         globalRedFlash--;
       }
 
-      // Check Game Over
-      const aliveUnits = activeUnits.filter(u => u.currentHealth > 0);
+      // 4. Update Game State / Wave
+      const aliveUnits = activeUnits.filter(u => u.state === 'ACTIVE' || u.state === 'RESPAWNING');
       const aliveTeams = new Set(aliveUnits.map(u => u.team));
-
-      if (aliveTeams.size <= 1) {
+      
+      // Check Game Over (Multiplayer only)
+      if (isMultiplayer && aliveTeams.size <= 1) {
         isGameOverRef.current = true;
         const winningTeam = aliveTeams.size === 1 ? Array.from(aliveTeams)[0] : 'None';
         const winnerName = aliveUnits.length > 0 ? aliveUnits[0].name : 'Empate';
-        const summary = loggerRef.current.getSummary(winnerName, (winningTeam as string) || 'None', activeUnitsRef.current);
-
-        // ─── Detener grabación y generar video de la partida ─────────
-        const recorder = mediaRecorderRef.current;
-        if (recorder && recorder.state !== 'inactive') {
-          // Pequeño delay para capturar el frame final (pantalla de victoria)
-          setTimeout(() => {
-            recorder.stop(); // Dispara recorder.onstop → descarga automática
-          }, 800);
-        }
-        // ──────────────────────────────────────────────────────────────
-
-        onGameOver(summary);
+        onGameOverRef.current(winnerName, (winningTeam as string) || 'None');
         return;
       }
 
+      // Check for player death
+      const playersAlive = activeUnits.filter(u => u.team === 'player' && u.currentHealth > 0).length;
+      if (playersAlive === 0 && waveManagerRef.current.isWaveActive) {
+          waveManagerRef.current.handlePlayerFailure();
+      }
 
       // Throttle React state updates
       const currentNow = Date.now();
       if (currentNow - lastUpdateRef.current > 100) {
-        onStatsUpdate(activeUnits.map(u => ({ ...u })));
+        onStatsUpdateRef.current(activeUnits.map(u => ({ ...u })));
         lastUpdateRef.current = currentNow;
       }
 
@@ -2210,87 +2675,205 @@ export default function Arena({ activeUnitsConfig, onLog, onStatsUpdate, onGameO
 
     requestRef.current = requestAnimationFrame(gameLoop);
 
+    const handleAudioInit = () => {
+      AudioEcology.init();
+      AudioEcology.resume();
+    };
+    window.addEventListener('pointerdown', handleAudioInit, { once: true });
+    window.addEventListener('keydown', handleAudioInit, { once: true });
+
+    // Audio Ecology continuous update (throttled)
+    const audioInterval = setInterval(() => {
+       AudioEcology.updateEcology(activeUnitsRef.current);
+    }, 100);
+
     return () => {
+      waveManagerRef.current.destroy();
       window.removeEventListener('resize', resizeCanvas);
       window.removeEventListener('trigger-dash', handleTriggerDash);
+      window.removeEventListener('pointerdown', handleAudioInit);
+      window.removeEventListener('keydown', handleAudioInit);
       if (requestRef.current) cancelAnimationFrame(requestRef.current);
-      // Detener la grabación si el componente se desmonta antes del Game Over
-      const recorder = mediaRecorderRef.current;
-      if (recorder && recorder.state !== 'inactive') {
-        recorder.stop();
-      }
-
+      if (socket) socket.disconnect();
+      clearInterval(audioInterval);
     };
-  }, [activeUnitsConfig]); // Re-run if configs change
+  }, [isMultiplayer, roomId]);
 
   return (
-    <div className="relative w-full h-full">
-      <canvas
-        ref={canvasRef}
-        className="block w-full h-full"
-      />
-      
-      {/* AI Learning Overlay */}
-      <div className="absolute top-4 left-4 flex flex-col gap-2 pointer-events-none">
-        <div className="bg-black/60 backdrop-blur-sm border border-purple-500/30 rounded-lg p-3 text-xs text-purple-300 font-mono shadow-[0_0_15px_rgba(168,85,247,0.2)]">
-          <div className="flex items-center gap-2 mb-1">
-            <span className="animate-pulse">🧠</span>
-            <span className="font-bold text-purple-400">IA Aprendiendo...</span>
-          </div>
-          <div className="text-gray-400">
-            Decisor Adaptativo: {isAutonomousMode ? 'Autónomo' : 'Asistido'}
-          </div>
+    <div className="relative w-full h-full flex flex-col">
+      <div className="relative w-full h-full bg-black overflow-hidden">
+        {/* Robot Status Bar */}
+        <div className="absolute top-20 right-6 z-20 flex flex-col gap-2 pointer-events-auto">
+          {activeUnitsRef.current.filter(u => u.team !== 'enemy').map((robot) => (
+            <div 
+              key={`status-bar-${robot.id}`}
+              onClick={() => {
+                console.log('Robot clicked:', robot.id);
+                onSelectRobot(robot.id);
+              }}
+              className={`px-3 py-1 rounded-full border text-[10px] font-mono transition-all backdrop-blur-sm cursor-pointer hover:scale-105 ${
+                selectedRobotId === robot.id ? 'ring-2 ring-white scale-105' : ''
+              } ${
+                robot.state === 'ACTIVE' 
+                  ? 'bg-green-500/20 border-green-500/50 text-green-300' 
+                  : 'bg-yellow-500/20 border-yellow-500/50 text-yellow-300 animate-pulse'
+              }`}
+            >
+              {robot.name} • {robot.state === 'ACTIVE' ? 'LISTO' : `REPARANDO (${Math.ceil(robot.respawnTimer || 0)}s)`}
+            </div>
+          ))}
         </div>
 
-        {/* Memory Panel (Shows for first active unit) */}
-        {activeUnitsRef.current.length > 0 && brainsRef.current.has(activeUnitsRef.current[0].classId) && (
-          <div className="bg-black/60 backdrop-blur-sm border border-blue-500/30 rounded-lg p-3 text-xs text-blue-300 font-mono w-64">
-            <div className="font-bold text-blue-400 mb-2 border-b border-blue-500/30 pb-1">
-              Memoria: {activeUnitsRef.current[0].name}
-            </div>
-            <div className="flex flex-col gap-1">
-              {brainsRef.current.get(activeUnitsRef.current[0].classId)?.memory.slice(0, 3).map((log, i) => {
-                const actionName = log.action.startsWith('combo_') 
-                  ? activeUnitsRef.current[0].combos?.find(c => c.id === log.action)?.name || 'Combo'
-                  : log.action.split('->')[1] || log.action;
+        <canvas
+          ref={canvasRef}
+          onClick={(e) => {
+            const canvas = canvasRef.current;
+            if (!canvas) return;
+            const rect = canvas.getBoundingClientRect();
+            const x = e.clientX - rect.left;
+            const y = e.clientY - rect.top;
+            
+            // Check for units
+            let found = false;
+            for (const robot of activeUnitsRef.current) {
+              const dx = robot.x - x;
+              const dy = robot.y - y;
+              const dist = Math.sqrt(dx * dx + dy * dy);
+              if (dist < robot.radius * 2) {
+                onSelectRobot(robot.id);
+                found = true;
+                break;
+              }
+            }
+            if (!found) onSelectRobot(null);
+          }}
+          className="block w-full h-full cursor-crosshair"
+        />
+      </div>
+      
+      {/* HUD and other UI content */}
+      <div className="flex-1 overflow-auto bg-gray-900 p-4">
+        {/* Existing HUD and Panel content here */}
+      </div>
 
+      {/* HUD Toggle Button (Moved) */}
+      <div className="absolute top-4 right-4 z-30 flex flex-col items-end gap-2 text-right pointer-events-auto">
+        <div className="flex gap-2">
+          <button
+            onClick={() => {
+              AudioEcology.init();
+              AudioEcology.resume();
+              setIsAudioMuted(AudioEcology.toggleMute());
+            }}
+            className={`flex items-center justify-center w-10 h-10 rounded-lg shadow-lg font-bold transition-all border ${
+              isAudioMuted 
+                ? 'bg-gray-800 border-red-500/50 text-red-400 hover:bg-gray-700' 
+                : 'bg-gray-900 border-green-500/50 text-green-400 hover:bg-gray-800'
+            }`}
+             title={isAudioMuted ? "Unmute Audio Ecosystem" : "Mute Audio Ecosystem"}
+          >
+            {isAudioMuted ? '🔇' : '🔊'}
+          </button>
+
+          <button
+            onClick={() => setShowIAOverlay(!showIAOverlay)}
+            className="flex items-center gap-2 px-3 py-2 bg-gray-900 border border-purple-500/50 hover:bg-gray-800 text-purple-300 rounded-lg shadow-lg font-mono text-xs font-bold transition-all"
+          >
+            <span>🧠 Panel IA</span>
+            <span className="text-gray-500">{showIAOverlay ? '▼' : '◀'}</span>
+          </button>
+        </div>
+
+        {/* Expandable Panel */}
+        {showIAOverlay && (
+          <div className="flex flex-col gap-3 items-end pointer-events-auto">
+            {/* Autonomous Toggle */}
+            <button
+              onClick={() => setIsAutonomousMode(!isAutonomousMode)}
+              className={`px-4 py-2 rounded-lg font-mono text-xs font-bold transition-all w-full text-center ${
+                isAutonomousMode 
+                  ? 'bg-purple-600 text-white shadow-[0_0_15px_rgba(147,51,234,0.5)] border border-purple-400' 
+                  : 'bg-gray-800 text-gray-400 border border-gray-600 hover:bg-gray-700'
+              }`}
+            >
+              {isAutonomousMode ? 'MODO AUTÓNOMO: ON' : 'MODO AUTÓNOMO: OFF'}
+            </button>
+
+            {/* AI Learning Status */}
+            <div className="bg-black/80 backdrop-blur-md border border-purple-500/30 rounded-lg p-3 text-xs text-purple-300 font-mono shadow-[0_0_15px_rgba(168,85,247,0.2)] w-64 text-left">
+              <div className="flex items-center gap-2 mb-1">
+                <span className="animate-pulse">🧠</span>
+                <span className="font-bold text-purple-400">IA Aprendiendo...</span>
+              </div>
+              <div className="text-gray-400">
+                Decisor: {isAutonomousMode ? 'Autónomo' : 'Asistido'}
+              </div>
+            </div>
+
+            {/* Panel de Memoria de Robot Seleccionado */}
+            {selectedRobotId && (
+              (() => {
+                const robot = activeUnitsRef.current.find(u => u.id === selectedRobotId);
+                if (!robot) return null;
+                const brain = brainsRef.current.get(robot.classId);
                 return (
-                  <div key={i} className="flex justify-between items-center bg-black/40 p-1 rounded">
-                    <span className="truncate w-32" title={actionName}>{actionName}</span>
-                    <span className={log.wasIncapacitated ? 'text-yellow-400' : 'text-gray-400'}>
-                      {log.wasIncapacitated ? 'Bloqueado' : 'Libre'}
-                    </span>
+                  <div className="bg-black/80 backdrop-blur-md border border-emerald-500/30 rounded-lg p-3 text-xs text-emerald-300 font-mono w-64 text-left shadow-[0_0_15px_rgba(16,185,129,0.2)]">
+                    <div className="font-bold text-emerald-400 mb-2 border-b border-emerald-500/30 pb-1 flex justify-between">
+                      <span>Memoria: {robot.name}</span>
+                      <span className="text-gray-400">{robot.team}</span>
+                    </div>
+
+                    <div className="grid grid-cols-2 gap-2 mb-2 pb-2 border-b border-emerald-500/20">
+                      <div>
+                        <span className="block text-gray-500 text-[10px]">TRAUMA</span>
+                        <span className="text-red-400 font-bold">{robot.trauma ? robot.trauma.toFixed(1) : '0.0'}</span>
+                      </div>
+                      <div>
+                        <span className="block text-gray-500 text-[10px]">MORALE</span>
+                        <span className="text-blue-400 font-bold">{robot.morale ? Math.floor(robot.morale * 100) : 100}%</span>
+                      </div>
+                      <div className="col-span-2">
+                        <span className="block text-gray-500 text-[10px]">FIRMA COGNITIVA</span>
+                        <span className="text-indigo-400 font-bold tracking-widest">{robot.cognitiveSignature || 'DEFAULT'}</span>
+                      </div>
+                    </div>
+
+                    <div className="text-gray-500 text-[10px] mb-1">ÚLTIMAS DECISIONES</div>
+                    <div className="flex flex-col gap-1">
+                      {brain?.memory?.slice(0, 3).map((log, i) => {
+                        const actionName = log.action.startsWith('combo_') 
+                          ? robot.combos?.find(c => c.id === log.action)?.name || 'Combo'
+                          : log.action.split('->')[1] || log.action;
+
+                        return (
+                          <div key={`brain-memory-${log.timestamp}-${log.action}-${i}`} className="flex justify-between items-center bg-black/40 p-1 rounded">
+                            <span className="truncate w-32" title={actionName}>{actionName}</span>
+                            <span className={log.wasIncapacitated ? 'text-yellow-400' : 'text-gray-400'}>
+                              {log.wasIncapacitated ? 'Bloqueado' : 'Libre'}
+                            </span>
+                          </div>
+                        );
+                      })}
+                      {(!brain?.memory || brain.memory.length === 0) && (
+                        <div className="text-gray-500 italic">Sin recuerdos recientes</div>
+                      )}
+                    </div>
+                    
+                    <div className="mt-2 pt-2 border-t border-emerald-500/30">
+                      <span className="text-gray-400">Conducta Actual: </span>
+                      <span className="text-amber-400 font-bold">
+                        {robot.comboState?.comboName || 'Autónomo'}
+                      </span>
+                    </div>
                   </div>
                 );
-              })}
-              {(!brainsRef.current.get(activeUnitsRef.current[0].classId)?.memory || brainsRef.current.get(activeUnitsRef.current[0].classId)?.memory.length === 0) && (
-                <div className="text-gray-500 italic">Sin recuerdos recientes</div>
-              )}
-            </div>
-            
-            <div className="mt-2 pt-2 border-t border-blue-500/30">
-              <span className="text-gray-400">Último Combo: </span>
-              <span className="text-amber-400 font-bold">
-                 {activeUnitsRef.current[0].comboState?.comboName || 'Ninguno'}
-              </span>
-            </div>
+              })()
+            )}
           </div>
         )}
       </div>
-
-      {/* Autonomous Toggle (Interactive) */}
-      <div className="absolute top-4 right-4">
-        <button
-          onClick={() => setIsAutonomousMode(!isAutonomousMode)}
-          className={`px-4 py-2 rounded-lg font-mono text-xs font-bold transition-all ${
-            isAutonomousMode 
-              ? 'bg-purple-600 text-white shadow-[0_0_15px_rgba(147,51,234,0.5)] border border-purple-400' 
-              : 'bg-gray-800 text-gray-400 border border-gray-600 hover:bg-gray-700'
-          }`}
-        >
-          {isAutonomousMode ? 'MODO AUTÓNOMO: ON' : 'MODO AUTÓNOMO: OFF'}
-        </button>
-      </div>
     </div>
   );
-}
+});
+
+export default Arena;

@@ -1,3 +1,4 @@
+import { GlobalRNG } from "../shared/deterministicRNG";
 import { RobotConfig, ComboDefinition, ComboStep, ComboTag } from '../types';
 import { AVAILABLE_ABILITIES } from './AbilityPool';
 
@@ -5,8 +6,8 @@ const PREFIXES = ['Táctico', 'Aura', 'Fénix', 'Sombra', 'Tormenta', 'Acero', '
 const SUFFIXES = ['Veloz', 'Implacable', 'Eléctrica', 'Vanguardia', 'Defensiva', 'Fugaz', 'Viral', 'Letal'];
 
 function generateComboName(): string {
-  const prefix = PREFIXES[Math.floor(Math.random() * PREFIXES.length)];
-  const suffix = SUFFIXES[Math.floor(Math.random() * SUFFIXES.length)];
+  const prefix = PREFIXES[Math.floor(GlobalRNG.random() * PREFIXES.length)];
+  const suffix = SUFFIXES[Math.floor(GlobalRNG.random() * SUFFIXES.length)];
   return `${prefix} ${suffix}`;
 }
 
@@ -27,9 +28,12 @@ export class ComboSynthesizer {
       case 'teleport': return 30;
       case 'phase_shift': return 25;
       case 'rock_shield': return 40;
+      case 'energy_shield': return 35;
       case 'emp': return 50;
       case 'shoot': return 5;
       case 'defend': return 15;
+      case 'dash': return 20;
+      case 'retreat': return 10;
       default: return 10;
     }
   }
@@ -37,8 +41,8 @@ export class ComboSynthesizer {
   static generateTags(steps: string[]): ComboTag[] {
     const tags: Set<ComboTag> = new Set();
     if (steps.includes('shoot') || steps.includes('emp')) tags.add('burst');
-    if (steps.includes('rock_shield') || steps.includes('defend')) tags.add('survival');
-    if (steps.includes('dodge') || steps.includes('teleport') || steps.includes('phase_shift')) tags.add('flank');
+    if (steps.includes('rock_shield') || steps.includes('energy_shield') || steps.includes('defend')) tags.add('survival');
+    if (steps.includes('dodge') || steps.includes('dash') || steps.includes('teleport') || steps.includes('phase_shift') || steps.includes('retreat')) tags.add('flank');
     if (steps.includes('emp')) tags.add('anti-swarm');
     
     // Merge ability tags
@@ -84,7 +88,7 @@ export class ComboSynthesizer {
     const combos: ComboDefinition[] = [];
 
     // Synthesize randomly between 5 and 10 combos for this robot
-    const numCombos = 5 + Math.floor(Math.random() * 5);
+    const numCombos = 5 + Math.floor(GlobalRNG.random() * 5);
 
     for (let i = 0; i < numCombos; i++) {
         let attempts = 0;
@@ -94,12 +98,12 @@ export class ComboSynthesizer {
 
         while (!valid && attempts < 20) {
             attempts++;
-            const numSteps = 2 + Math.floor(Math.random() * 3); // 2 to 4 steps
+            const numSteps = 2 + Math.floor(GlobalRNG.random() * 3); // 2 to 4 steps
             const stepNames: string[] = [];
             totalCost = 0;
 
             for (let j = 0; j < numSteps; j++) {
-                const action = availableActions[Math.floor(Math.random() * availableActions.length)];
+                const action = availableActions[Math.floor(GlobalRNG.random() * availableActions.length)];
                 stepNames.push(action);
                 totalCost += this.getOvrCost(action);
             }
@@ -119,7 +123,7 @@ export class ComboSynthesizer {
             }
             
             combos.push({
-                id: `combo_${Date.now()}_${Math.random().toString(36).substring(2, 9)}`,
+                id: `combo_${Date.now()}_${GlobalRNG.random().toString(36).substring(2, 9)}`,
                 name: synergy.isSynergy ? synergy.combinedName! : generateComboName(),
                 steps: comboSteps,
                 totalOvrCost: totalCost,
