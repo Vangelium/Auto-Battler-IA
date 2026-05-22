@@ -9,6 +9,7 @@ import {
   getWeaponFrameForPart,
   resolveWeaponFirePattern,
   resolveWeaponTarjetIds,
+  installWeaponTarjet,
 } from './WeaponTarjetEngine';
 import { buildFirePatternShots } from './FirePatternEngine';
 
@@ -128,5 +129,24 @@ describe('WeaponTarjetEngine', () => {
     assert.equal(nextLoadout.weaponTarjets.length, 2);
     assert.notEqual(nextLoadout.weaponTarjets[0], 'tarjet_stream_driver');
     assert.equal(nextLoadout.weaponFrame.installedTarjets[0], nextLoadout.weaponTarjets[0]);
+  });
+
+  it('offers the new defensive shield tarjet for ranged weapons', () => {
+    const frame = getWeaponFrameForPart('part_blaster');
+    assert.ok(frame);
+    const compatible = getCompatibleTarjetsForFrame(frame);
+    assert.ok(compatible.some(tarjet => tarjet.id === 'tarjet_nanoshield_pulse'));
+  });
+
+  it('installs a tarjet directly in a specific slot and prevents duplication by swapping', () => {
+    const config = makeConfig({
+      weaponTarjets: ['tarjet_stream_driver', 'tarjet_kinetic_payload'],
+    });
+
+    const next1 = installWeaponTarjet(config, 0, 'tarjet_parallel_dual');
+    assert.deepEqual(next1.weaponTarjets, ['tarjet_parallel_dual', 'tarjet_kinetic_payload']);
+
+    const next2 = installWeaponTarjet(config, 0, 'tarjet_kinetic_payload');
+    assert.deepEqual(next2.weaponTarjets, ['tarjet_kinetic_payload', 'tarjet_stream_driver']);
   });
 });

@@ -2,10 +2,11 @@ import React, { useState, useEffect, useMemo, useRef } from 'react';
 import {
   Plus, Play, Info, Trash2, Copy, Save, X, Cpu,
   Zap, Crosshair, BarChart3, Terminal, Activity,
-  Dna, Microscope, AlertTriangle, ShieldCheck, Layers, Database
+  Dna, Microscope, AlertTriangle, ShieldCheck, Layers, Database,
+  Lock, Check, Settings, RotateCw
 } from 'lucide-react';
 import { motion, AnimatePresence } from 'framer-motion';
-import { RobotConfig, RobotState } from '../types';
+import { RobotConfig, RobotState, WeaponTarjetKind, WeaponTarjetId } from '../types';
 import { ROBOT_CONFIGS, SHOP_CATALOG, PROTECTIONS, WEAPONS, MOVEMENTS } from '../constants';
 import { UnitIdentity, UnitIdentityManager, TRAIT_CATALOG } from '../utils/UnitIdentityManager';
 import {
@@ -17,7 +18,7 @@ import IncubatorArena from './IncubatorArena';
 import PartsSelectorModal from './PartsSelectorModal';
 import { PARTS_DB } from '../data/partsData';
 import { applyPartsToConfig, normalizePartId } from '../utils/buildRobot';
-import { cycleWeaponTarjet, getWeaponReadout } from '../game/WeaponTarjetEngine';
+import { cycleWeaponTarjet, getWeaponReadout, installWeaponTarjet, getCompatibleTarjetsForFrame, resolveWeaponFrame, WEAPON_TARJETS } from '../game/WeaponTarjetEngine';
 import {
   DeploymentSlotId,
   normalizeDeploymentSlots,
@@ -130,7 +131,13 @@ export default function SetupScreen({
   );
   const [selectedAnchorFragmentId, setSelectedAnchorFragmentId] = useState<string | null>(null);
   const [sutureFeedback, setSutureFeedback] = useState<'anchored' | 'sedated' | null>(null);
+  const [activeTarjetSlotIndex, setActiveTarjetSlotIndex] = useState<number | null>(null);
+  const [activeTarjetCategory, setActiveTarjetCategory] = useState<WeaponTarjetKind>('payload');
   const logEndRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    setActiveTarjetSlotIndex(null);
+  }, [selectedRobotId]);
 
   const selectedRobot = useMemo(() =>
     customConfigs.find(r => r.id === selectedRobotId) || null,
@@ -513,6 +520,22 @@ export default function SetupScreen({
     onUpdateCustomConfig(updated);
     setBuild(null);
     setActiveViveroPanel('unit');
+  };
+
+  const handleSelectWeaponTarjet = (slotIndex: number, tarjetId: WeaponTarjetId) => {
+    if (!selectedRobot || !selectedWeaponPreview) return;
+
+    const nextLoadout = installWeaponTarjet(selectedWeaponPreview, slotIndex, tarjetId);
+    const updated = applyPartsToConfig({
+      ...selectedWeaponPreview,
+      weaponFrame: nextLoadout.weaponFrame,
+      weaponTarjets: nextLoadout.weaponTarjets,
+    });
+
+    onUpdateCustomConfig(updated);
+    setBuild(null);
+    setActiveViveroPanel('unit');
+    setActiveTarjetSlotIndex(null);
   };
   const selectedObservation = selectedRobot ? getUnitObservation(selectedRobot, selectedIdentity) : '';
   const selectedSoulId = selectedRobot?.soulId || 'S-pendiente';
@@ -1002,235 +1025,482 @@ export default function SetupScreen({
                         </div>
                       </div>
                     ) : (
-                      <>
-                        <div className="flex items-start justify-between gap-3">
-                          <div className="min-w-0">
-                            <h3 className="truncate text-xl font-black uppercase text-white">{selectedRobot.name}</h3>
-                            <div className="mt-1 truncate text-[10px] font-mono text-cyan-300/70">ID {selectedRobot.id}</div>
-                          </div>
-                          <div className="flex gap-2">
-                            <button onClick={handleClone} className="border border-cyan-500/30 px-3 py-2 text-[10px] font-black uppercase text-cyan-300">
-                              <Copy size={13} className="inline" /> Clonar
-                            </button>
-                            <button onClick={handleDesguazar} className="border border-red-500/30 px-3 py-2 text-[10px] font-black uppercase text-red-300">
-                              <Trash2 size={13} className="inline" /> Desarmar
-                            </button>
-                          </div>
-                        </div>
-
-                        <div className="grid gap-2 text-[10px] font-mono uppercase text-slate-400">
-                          <span className="truncate border border-cyan-500/10 bg-cyan-500/5 px-2 py-1 text-cyan-300/80">Soul {selectedSoulId}</span>
-                          <span className="truncate border border-emerald-500/10 bg-emerald-500/5 px-2 py-1 text-emerald-300/75">Linaje {selectedLineageId}</span>
-                          <span className="truncate border border-slate-500/10 bg-white/5 px-2 py-1 text-slate-300/75">Cuerpo {selectedBodyId}</span>
-                        </div>
-
-                        <div className="border border-cyan-500/10 bg-cyan-500/5 p-3">
-                          <div className="text-[9px] font-black uppercase tracking-[0.2em] text-cyan-300/80">
-                            Observacion del Vivero
-                          </div>
-                          <div className="mt-1 text-[11px] font-mono leading-relaxed text-slate-300">
-                            {selectedObservation}
-                          </div>
-                        </div>
-
-                        {selectedRobot.inheritedMemory && (
-                          <div className="border border-fuchsia-500/20 bg-fuchsia-500/5 p-3">
-                            <div className="text-[9px] font-black uppercase tracking-[0.2em] text-fuchsia-300">
-                              Noegenesis / Condensacion
-                            </div>
-                            <div className="mt-1 text-[11px] font-mono text-fuchsia-100">
-                              Fragmento: "{selectedRobot.inheritedMemory.memoryText}"
-                            </div>
-                            {selectedRobot.inheritedMemory.sourceSoulId && (
-                              <div className="mt-1 text-[10px] font-mono text-slate-500">
-                                Origen: {selectedRobot.inheritedMemory.sourceSoulId}
+                      <AnimatePresence mode="wait">
+                        {activeTarjetSlotIndex === null ? (
+                          <motion.div
+                            key="unit-details"
+                            initial={{ opacity: 0, x: -10 }}
+                            animate={{ opacity: 1, x: 0 }}
+                            exit={{ opacity: 0, x: 10 }}
+                            transition={{ duration: 0.15 }}
+                            className="space-y-4"
+                          >
+                            <div className="flex items-start justify-between gap-3">
+                              <div className="min-w-0">
+                                <h3 className="truncate text-xl font-black uppercase text-white">{selectedRobot.name}</h3>
+                                <div className="mt-1 truncate text-[10px] font-mono text-cyan-300/70">ID {selectedRobot.id}</div>
                               </div>
-                            )}
-                          </div>
-                        )}
-
-                        <div className="border border-amber-400/20 bg-amber-500/5 p-3">
-                          <div className="flex items-start justify-between gap-3">
-                            <div className="min-w-0">
-                              <div className="flex items-center gap-2 text-[9px] font-black uppercase tracking-[0.2em] text-amber-300">
-                                <Crosshair size={13} />
-                                Matriz de Arma
-                              </div>
-                              <div className="mt-1 truncate text-sm font-black uppercase text-white">
-                                {selectedWeaponReadout?.frameName || 'Frame no sincronizado'}
+                              <div className="flex gap-2">
+                                <button onClick={handleClone} className="border border-cyan-500/30 px-3 py-2 text-[10px] font-black uppercase text-cyan-300 cursor-pointer">
+                                  <Copy size={13} className="inline" /> Clonar
+                                </button>
+                                <button onClick={handleDesguazar} className="border border-red-500/30 px-3 py-2 text-[10px] font-black uppercase text-red-300 cursor-pointer">
+                                  <Trash2 size={13} className="inline" /> Desarmar
+                                </button>
                               </div>
                             </div>
-                            <div className="shrink-0 border border-amber-300/20 bg-black/35 px-2 py-1 text-[10px] font-black uppercase text-amber-200">
-                              {selectedWeaponReadout ? `${selectedWeaponReadout.usedSlots}/${selectedWeaponReadout.tarjetSlots}` : '0/0'} slots
-                            </div>
-                          </div>
 
-                          <div className="mt-3 grid gap-2 sm:grid-cols-2">
-                            {selectedWeaponReadout && selectedWeaponReadout.tarjets.length > 0 ? (
-                              selectedWeaponReadout.tarjets.map((tarjet, index) => (
-                                <div key={`${tarjet.id}-${index}`} className="border border-white/10 bg-slate-950/55 p-2">
-                                  <div className="flex items-center justify-between gap-2">
-                                    <span className="truncate text-[10px] font-black uppercase text-amber-100">
-                                      S{index + 1} / {tarjet.name}
-                                    </span>
-                                    <span className="shrink-0 text-[8px] font-mono uppercase text-slate-500">
-                                      {tarjet.kind}
-                                    </span>
-                                  </div>
-                                  <div className="mt-1 line-clamp-2 text-[10px] font-mono leading-snug text-slate-400">
-                                    {tarjet.description}
-                                  </div>
-                                  <button
-                                    type="button"
-                                    onClick={() => handleCycleWeaponTarjet(index)}
-                                    className="mt-2 w-full border border-amber-300/25 bg-amber-300/10 px-2 py-1.5 text-[9px] font-black uppercase tracking-[0.16em] text-amber-100 transition hover:border-amber-200 hover:bg-amber-300/20"
-                                  >
-                                    Rotar Tarjet
-                                  </button>
+                            <div className="grid gap-2 text-[10px] font-mono uppercase text-slate-400">
+                              <span className="truncate border border-cyan-500/10 bg-cyan-500/5 px-2 py-1 text-cyan-300/80">Soul {selectedSoulId}</span>
+                              <span className="truncate border border-emerald-500/10 bg-emerald-500/5 px-2 py-1 text-emerald-300/75">Linaje {selectedLineageId}</span>
+                              <span className="truncate border border-slate-500/10 bg-white/5 px-2 py-1 text-slate-300/75">Cuerpo {selectedBodyId}</span>
+                            </div>
+
+                            <div className="border border-cyan-500/10 bg-cyan-500/5 p-3">
+                              <div className="text-[9px] font-black uppercase tracking-[0.2em] text-cyan-300/80">
+                                Observacion del Vivero
+                              </div>
+                              <div className="mt-1 text-[11px] font-mono leading-relaxed text-slate-300">
+                                {selectedObservation}
+                              </div>
+                            </div>
+
+                            {selectedRobot.inheritedMemory && (
+                              <div className="border border-fuchsia-500/20 bg-fuchsia-500/5 p-3">
+                                <div className="text-[9px] font-black uppercase tracking-[0.2em] text-fuchsia-300">
+                                  Noegenesis / Condensacion
                                 </div>
-                              ))
-                            ) : (
-                              <div className="border border-white/10 bg-slate-950/55 p-2 text-[10px] font-mono uppercase text-slate-500">
-                                Sin Tarjets activos.
+                                <div className="mt-1 text-[11px] font-mono text-fuchsia-100">
+                                  Fragmento: "{selectedRobot.inheritedMemory.memoryText}"
+                                </div>
+                                {selectedRobot.inheritedMemory.sourceSoulId && (
+                                  <div className="mt-1 text-[10px] font-mono text-slate-500">
+                                    Origen: {selectedRobot.inheritedMemory.sourceSoulId}
+                                  </div>
+                                )}
                               </div>
                             )}
-                          </div>
 
-                          <div className="mt-3 border border-cyan-400/10 bg-cyan-500/5 p-2">
-                            <div className="flex items-center gap-2 text-[9px] font-black uppercase tracking-[0.18em] text-cyan-300/80">
-                              <Layers size={12} />
-                              Doctrina de Uso
-                            </div>
-                            <div className="mt-2 flex flex-wrap gap-2">
-                              {(selectedWeaponReadout?.doctrineLabels || ['Lejos: precision', 'Presion: cadencia', 'Enjambre: saturacion']).map(label => (
-                                <span key={label} className="border border-cyan-300/10 bg-black/40 px-2 py-1 text-[9px] font-mono uppercase text-cyan-100/75">
-                                  {label}
-                                </span>
-                              ))}
-                            </div>
-                          </div>
-                        </div>
-
-                        <div className={`border p-3 transition ${
-                          isSuturePrepared
-                            ? 'border-fuchsia-400/45 bg-fuchsia-500/10 shadow-[0_0_28px_rgba(217,70,239,0.16)]'
-                            : 'border-fuchsia-500/20 bg-black/35'
-                        }`}>
-                          <div className="flex items-center justify-between gap-3">
-                            <div>
-                              <div className="text-[9px] font-black uppercase tracking-[0.2em] text-fuchsia-300">
-                                Anclaje de Memoria
-                              </div>
-                              <div className="mt-1 text-[10px] font-mono uppercase text-slate-500">
-                                {selectedActiveAnchors.length > 0
-                                  ? `${selectedActiveAnchors.length} sutura activa`
-                                  : 'Ranura vacia'}
-                              </div>
-                            </div>
-                            <button
-                              onClick={handleAnchorSelectedFragment}
-                              disabled={!anchorCandidate}
-                              className={`shrink-0 border px-3 py-2 text-[10px] font-black uppercase transition ${
-                                anchorCandidate
-                                  ? 'border-fuchsia-300 bg-fuchsia-300 text-slate-950 shadow-[0_0_24px_rgba(217,70,239,0.28)] hover:bg-fuchsia-200'
-                                  : 'cursor-not-allowed border-white/10 bg-slate-900 text-slate-600'
-                              }`}
-                            >
-                              {anchorCandidate ? `Confirmar -${anchorPreviewCost}%` : 'Sin memoria'}
-                            </button>
-                          </div>
-
-                          {selectedMemoryAnchors.length > 0 && (
-                            <div className="mt-3 space-y-2">
-                              {selectedMemoryAnchors.slice(0, 3).map(anchor => {
-                                const source = noegenesisSignal.fragments.find(fragment => fragment.id === anchor.fragmentId);
-                                const isDormant = anchor.status === 'dormant';
-
-                                return (
-                                  <div key={anchor.id} className="border border-white/10 bg-slate-950/60 p-2">
-                                    <div className="flex items-center justify-between gap-2">
-                                      <span className="truncate text-[10px] font-black uppercase text-slate-200">
-                                        {source?.tacticalTrait || source?.memoryText || 'Memoria anclada'}
-                                      </span>
-                                      <span className={`text-[9px] font-mono uppercase ${isDormant ? 'text-slate-500' : 'text-fuchsia-300'}`}>
-                                        {anchor.status}
-                                      </span>
-                                    </div>
-                                    <div className="mt-1 text-[9px] font-mono text-slate-500">
-                                      Costo base {anchor.stabilityCost}% / Origen {source?.sourceSoulId || 'desconocido'}
-                                    </div>
+                            <div className="border border-amber-400/20 bg-amber-500/5 p-3">
+                              <div className="flex items-start justify-between gap-3">
+                                <div className="min-w-0">
+                                  <div className="flex items-center gap-2 text-[9px] font-black uppercase tracking-[0.2em] text-amber-300">
+                                    <Crosshair size={13} />
+                                    Matriz de Arma
                                   </div>
-                                );
-                              })}
-                            </div>
-                          )}
+                                  <div className="mt-1 truncate text-sm font-black uppercase text-white">
+                                    {selectedWeaponReadout?.frameName || 'Frame no sincronizado'}
+                                  </div>
+                                </div>
+                                <div className="shrink-0 border border-amber-300/20 bg-black/35 px-2 py-1 text-[10px] font-black uppercase text-amber-200">
+                                  {selectedWeaponReadout ? `${selectedWeaponReadout.usedSlots}/${selectedWeaponReadout.tarjetSlots}` : '0/0'} slots
+                                </div>
+                              </div>
 
-                          {anchorCandidate && anchorPreview && (
-                            <div className="mt-3 border border-fuchsia-500/10 bg-fuchsia-500/5 p-2 text-[10px] font-mono leading-relaxed text-slate-300">
-                              <div className="text-[9px] font-black uppercase tracking-[0.18em] text-fuchsia-300">
-                                {anchorCandidateLabel}
+                              <div className="mt-3 grid gap-2 sm:grid-cols-2">
+                                {selectedWeaponReadout && selectedWeaponReadout.tarjets.length > 0 ? (
+                                  selectedWeaponReadout.tarjets.map((tarjet, index) => (
+                                    <div key={`${tarjet.id}-${index}`} className="border border-white/10 bg-slate-950/55 p-2">
+                                      <div className="flex items-center justify-between gap-2">
+                                        <span className="truncate text-[10px] font-black uppercase text-amber-100">
+                                          S{index + 1} / {tarjet.name}
+                                        </span>
+                                        <span className="shrink-0 text-[8px] font-mono uppercase text-slate-500">
+                                          {tarjet.kind}
+                                        </span>
+                                      </div>
+                                      <div className="mt-1 line-clamp-2 text-[10px] font-mono leading-snug text-slate-400">
+                                        {tarjet.description}
+                                      </div>
+                                      <div className="mt-2 flex gap-1.5">
+                                        <button
+                                          type="button"
+                                          onClick={() => {
+                                            setActiveTarjetSlotIndex(index);
+                                            setActiveTarjetCategory(tarjet.kind as WeaponTarjetKind);
+                                          }}
+                                          className="flex-1 flex items-center justify-center gap-1 border border-cyan-400/30 bg-cyan-950/40 px-2 py-1.5 text-[9px] font-black uppercase tracking-[0.12em] text-cyan-200 transition hover:border-cyan-300 hover:bg-cyan-400/20 cursor-pointer"
+                                        >
+                                          <Settings size={10} />
+                                          Configurar
+                                        </button>
+                                        <button
+                                          type="button"
+                                          onClick={() => handleCycleWeaponTarjet(index)}
+                                          title="Rotar secuencialmente"
+                                          className="flex shrink-0 items-center justify-center border border-amber-400/30 bg-amber-950/30 px-2.5 py-1.5 text-amber-200 transition hover:border-amber-300 hover:bg-amber-400/20 cursor-pointer"
+                                        >
+                                          <RotateCw size={10} />
+                                        </button>
+                                      </div>
+                                    </div>
+                                  ))
+                                ) : (
+                                  <div className="border border-white/10 bg-slate-950/55 p-2 text-[10px] font-mono uppercase text-slate-500">
+                                    Sin Tarjets activos.
+                                  </div>
+                                )}
                               </div>
-                              <div className="mt-1">
-                                Fragmento: {anchorCandidateText}
+
+                              <div className="mt-3 border border-cyan-400/10 bg-cyan-500/5 p-2">
+                                <div className="flex items-center gap-2 text-[9px] font-black uppercase tracking-[0.18em] text-cyan-300/80">
+                                  <Layers size={12} />
+                                  Doctrina de Uso
+                                </div>
+                                <div className="mt-2 flex flex-wrap gap-2">
+                                  {(selectedWeaponReadout?.doctrineLabels || ['Lejos: precision', 'Presion: cadencia', 'Enjambre: saturacion']).map(label => (
+                                    <span key={label} className="border border-cyan-300/10 bg-black/40 px-2 py-1 text-[9px] font-mono uppercase text-cyan-100/75">
+                                      {label}
+                                    </span>
+                                  ))}
+                                </div>
                               </div>
-                              <div className="suture-thread mt-3 h-1.5 border border-fuchsia-500/10 bg-slate-950">
-                                <div
-                                  className={`h-full transition-all duration-500 ${
-                                    anchorPreview.projectedStability.fractureWarning ? 'bg-red-400' : 'bg-fuchsia-300'
+                            </div>
+
+                            <div className={`border p-3 transition ${
+                              isSuturePrepared
+                                ? 'border-fuchsia-400/45 bg-fuchsia-500/10 shadow-[0_0_28px_rgba(217,70,239,0.16)]'
+                                : 'border-fuchsia-500/20 bg-black/35'
+                            }`}>
+                              <div className="flex items-center justify-between gap-3">
+                                <div>
+                                  <div className="text-[9px] font-black uppercase tracking-[0.2em] text-fuchsia-300">
+                                    Anclaje de Memoria
+                                  </div>
+                                  <div className="mt-1 text-[10px] font-mono uppercase text-slate-500">
+                                    {selectedActiveAnchors.length > 0
+                                      ? `${selectedActiveAnchors.length} sutura activa`
+                                      : 'Ranura vacia'}
+                                  </div>
+                                </div>
+                                <button
+                                  onClick={handleAnchorSelectedFragment}
+                                  disabled={!anchorCandidate}
+                                  className={`shrink-0 border px-3 py-2 text-[10px] font-black uppercase transition cursor-pointer ${
+                                    anchorCandidate
+                                      ? 'border-fuchsia-300 bg-fuchsia-300 text-slate-950 shadow-[0_0_24px_rgba(217,70,239,0.28)] hover:bg-fuchsia-200'
+                                      : 'cursor-not-allowed border-white/10 bg-slate-900 text-slate-600'
                                   }`}
-                                  style={{
-                                    width: `${Math.max(2, anchorPreview.projectedStability.fractalStability)}%`,
-                                  }}
-                                />
+                                >
+                                  {anchorCandidate ? `Confirmar -${anchorPreviewCost}%` : 'Sin memoria'}
+                                </button>
                               </div>
-                              <div className="mt-1 text-slate-500">
-                                Impacto proyectado -{anchorPreview.totalCost}% / Estabilidad tras sutura {anchorPreview.projectedStability.fractalStability.toFixed(0)}%
-                              </div>
-                              {anchorPreview.saturationCost > 0 && (
-                                <div className="mt-1 text-amber-300/80">
-                                  Tension por memoria adicional: +{anchorPreview.saturationCost}%.
+
+                              {selectedMemoryAnchors.length > 0 && (
+                                <div className="mt-3 space-y-2">
+                                  {selectedMemoryAnchors.slice(0, 3).map(anchor => {
+                                    const source = noegenesisSignal.fragments.find(fragment => fragment.id === anchor.fragmentId);
+                                    const isDormant = anchor.status === 'dormant';
+
+                                    return (
+                                      <div key={anchor.id} className="border border-white/10 bg-slate-950/60 p-2">
+                                        <div className="flex items-center justify-between gap-2">
+                                          <span className="truncate text-[10px] font-black uppercase text-slate-200">
+                                            {source?.tacticalTrait || source?.memoryText || 'Memoria anclada'}
+                                          </span>
+                                          <span className={`text-[9px] font-mono uppercase ${isDormant ? 'text-slate-500' : 'text-fuchsia-300'}`}>
+                                            {anchor.status}
+                                          </span>
+                                        </div>
+                                        <div className="mt-1 text-[9px] font-mono text-slate-500">
+                                          Costo base {anchor.stabilityCost}% / Origen {source?.sourceSoulId || 'desconocido'}
+                                        </div>
+                                      </div>
+                                    );
+                                  })}
+                                </div>
+                              )}
+
+                              {anchorCandidate && anchorPreview && (
+                                <div className="mt-3 border border-fuchsia-500/10 bg-fuchsia-500/5 p-2 text-[10px] font-mono leading-relaxed text-slate-300">
+                                  <div className="text-[9px] font-black uppercase tracking-[0.18em] text-fuchsia-300">
+                                    {anchorCandidateLabel}
+                                  </div>
+                                  <div className="mt-1">
+                                    Fragmento: {anchorCandidateText}
+                                  </div>
+                                  <div className="suture-thread mt-3 h-1.5 border border-fuchsia-500/10 bg-slate-950">
+                                    <div
+                                      className={`h-full transition-all duration-500 ${
+                                        anchorPreview.projectedStability.fractureWarning ? 'bg-red-400' : 'bg-fuchsia-300'
+                                      }`}
+                                      style={{
+                                        width: `${Math.max(2, anchorPreview.projectedStability.fractalStability)}%`,
+                                      }}
+                                    />
+                                  </div>
+                                  <div className="mt-1 text-slate-500">
+                                    Impacto proyectado -{anchorPreview.totalCost}% / Estabilidad tras sutura {anchorPreview.projectedStability.fractalStability.toFixed(0)}%
+                                  </div>
+                                  {anchorPreview.saturationCost > 0 && (
+                                    <div className="mt-1 text-amber-300/80">
+                                      Tension por memoria adicional: +{anchorPreview.saturationCost}%.
+                                    </div>
+                                  )}
                                 </div>
                               )}
                             </div>
-                          )}
-                        </div>
 
-                        <div className="space-y-3">
-                          <div className="text-[10px] font-black uppercase tracking-widest text-slate-500">
-                            Ensamblaje
-                          </div>
-                          {(['SISTEMA', 'ARMA', 'MOVIMIENTO'] as const).map(slot => {
-                            const keyMap = { SISTEMA: 'sistema', ARMA: 'arma', MOVIMIENTO: 'movimiento' } as const;
-                            const partId = build?.parts[keyMap[slot]];
-                            const part = partId ? PARTS_DB[partId] : null;
+                            <div className="space-y-3">
+                              <div className="text-[10px] font-black uppercase tracking-widest text-slate-500">
+                                Ensamblaje
+                              </div>
+                              {(['SISTEMA', 'ARMA', 'MOVIMIENTO'] as const).map(slot => {
+                                const keyMap = { SISTEMA: 'sistema', ARMA: 'arma', MOVIMIENTO: 'movimiento' } as const;
+                                const partId = build?.parts[keyMap[slot]];
+                                const part = partId ? PARTS_DB[partId] : null;
 
-                            return (
+                                return (
+                                  <button
+                                    key={slot}
+                                    onClick={() => setActiveModalSlot(slot)}
+                                    className="flex w-full items-center justify-between border border-white/10 bg-black/40 p-3 text-left transition hover:border-cyan-500/50 cursor-pointer"
+                                  >
+                                    <span>
+                                      <span className="block text-[9px] font-bold uppercase text-slate-500">{slot}</span>
+                                      <span className="block text-sm font-black uppercase text-white">{part?.name || 'Vacio'}</span>
+                                    </span>
+                                    <span className="text-[10px] font-black uppercase text-cyan-300">Modificar</span>
+                                  </button>
+                                );
+                              })}
                               <button
-                                key={slot}
-                                onClick={() => setActiveModalSlot(slot)}
-                                className="flex w-full items-center justify-between border border-white/10 bg-black/40 p-3 text-left transition hover:border-cyan-500/50"
+                                onClick={handleSave}
+                                disabled={!build}
+                                className={`w-full border-2 py-3 text-xs font-black uppercase tracking-widest transition cursor-pointer ${
+                                  build
+                                    ? 'border-cyan-400 bg-cyan-500 text-black shadow-[0_0_20px_rgba(34,211,238,0.3)]'
+                                    : 'cursor-not-allowed border-transparent bg-slate-800 text-slate-600'
+                                }`}
                               >
-                                <span>
-                                  <span className="block text-[9px] font-bold uppercase text-slate-500">{slot}</span>
-                                  <span className="block text-sm font-black uppercase text-white">{part?.name || 'Vacio'}</span>
-                                </span>
-                                <span className="text-[10px] font-black uppercase text-cyan-300">Modificar</span>
+                                Estabilizar Configuracion
                               </button>
-                            );
-                          })}
-                          <button
-                            onClick={handleSave}
-                            disabled={!build}
-                            className={`w-full border-2 py-3 text-xs font-black uppercase tracking-widest transition ${
-                              build
-                                ? 'border-cyan-400 bg-cyan-500 text-black shadow-[0_0_20px_rgba(34,211,238,0.3)]'
-                                : 'cursor-not-allowed border-transparent bg-slate-800 text-slate-600'
-                            }`}
+                            </div>
+                          </motion.div>
+                        ) : (
+                          <motion.div
+                            key="tarjet-drawer"
+                            initial={{ opacity: 0, x: 15 }}
+                            animate={{ opacity: 1, x: 0 }}
+                            exit={{ opacity: 0, x: -15 }}
+                            transition={{ duration: 0.2, ease: 'easeOut' }}
+                            className="border border-cyan-500/20 bg-slate-950/80 p-4 relative space-y-4"
                           >
-                            Estabilizar Configuracion
-                          </button>
-                        </div>
-                      </>
+                            {/* Cabecera Premium */}
+                            <div className="flex items-start justify-between border-b border-cyan-500/20 pb-3 mb-2">
+                              <div>
+                                <div className="flex items-center gap-2 text-[9px] font-black uppercase tracking-[0.2em] text-cyan-300">
+                                  <Settings size={12} className="animate-spin-slow" />
+                                  Ranura S{activeTarjetSlotIndex + 1}
+                                </div>
+                                <h3 className="text-base font-black uppercase text-white tracking-wider mt-1">
+                                  CONFIGURAR TARJET
+                                </h3>
+                                <div className="text-[10px] font-mono text-slate-400 uppercase mt-0.5">
+                                  {selectedWeaponReadout?.frameName || 'Sistema de Arma'}
+                                </div>
+                              </div>
+                              <button
+                                onClick={() => setActiveTarjetSlotIndex(null)}
+                                className="border border-white/10 hover:border-red-500/40 bg-black/40 hover:bg-red-500/10 p-2 text-slate-400 hover:text-red-400 transition cursor-pointer"
+                                title="Cerrar Selector"
+                              >
+                                <X size={14} />
+                              </button>
+                            </div>
+
+                            {/* Selector de Categorías (Tabs Horizontales) */}
+                            <div>
+                              <div className="text-[9px] font-black uppercase tracking-widest text-slate-500 mb-1.5">
+                                Filtrar por Categoría
+                              </div>
+                              <div className="flex flex-wrap gap-1">
+                                {(() => {
+                                  const frame = selectedWeaponPreview ? resolveWeaponFrame(selectedWeaponPreview) : null;
+                                  const allowedKinds = frame
+                                    ? (frame.tags?.includes('melee')
+                                        ? new Set(['payload', 'melee', 'shield'])
+                                        : new Set(['payload', 'pattern', 'trajectory', 'shield']))
+                                    : new Set(['payload', 'pattern', 'trajectory', 'melee', 'shield']);
+
+                                  const categories: { kind: WeaponTarjetKind; label: string }[] = [
+                                    { kind: 'payload', label: 'Carga' },
+                                    { kind: 'pattern', label: 'Patrón' },
+                                    { kind: 'trajectory', label: 'Trayect.' },
+                                    { kind: 'melee', label: 'Melee' },
+                                    { kind: 'shield', label: 'Defensa' },
+                                  ];
+
+                                  return categories.map(({ kind, label }) => {
+                                    const isCompatible = allowedKinds.has(kind);
+                                    const isActive = activeTarjetCategory === kind;
+
+                                    return (
+                                      <button
+                                        key={kind}
+                                        disabled={!isCompatible}
+                                        onClick={() => {
+                                          if (isCompatible) {
+                                            setActiveTarjetCategory(kind);
+                                          }
+                                        }}
+                                        className={`flex-1 min-w-[64px] flex flex-col items-center justify-center py-2 px-1 border text-center transition cursor-pointer ${
+                                          !isCompatible
+                                            ? 'border-red-500/10 bg-red-950/5 text-red-500/40 cursor-not-allowed opacity-40'
+                                            : isActive
+                                              ? 'border-cyan-400 bg-cyan-950/45 text-cyan-200 shadow-[0_0_10px_rgba(34,211,238,0.15)] font-bold'
+                                              : 'border-white/10 bg-black/30 text-slate-400 hover:border-slate-700 hover:text-slate-200'
+                                        }`}
+                                      >
+                                        <span className="text-[10px] uppercase tracking-wider">{label}</span>
+                                        <span className="text-[7.5px] font-mono uppercase mt-0.5 leading-none">
+                                          {!isCompatible ? '🔒 Bloq' : kind}
+                                        </span>
+                                      </button>
+                                    );
+                                  });
+                                })()}
+                              </div>
+                            </div>
+
+                            {/* Lista de Tarjets de la categoría activa */}
+                            <div className="space-y-3 max-h-[360px] overflow-y-auto pr-1">
+                              {(() => {
+                                const tarjets = Object.values(WEAPON_TARJETS).filter(t => t.kind === activeTarjetCategory);
+                                const frame = selectedWeaponPreview ? resolveWeaponFrame(selectedWeaponPreview) : null;
+                                const currentTarjets = selectedWeaponPreview?.weaponTarjets || selectedWeaponPreview?.weaponFrame?.installedTarjets || [];
+                                const equippedIdInThisSlot = currentTarjets[activeTarjetSlotIndex] || null;
+
+                                if (tarjets.length === 0) {
+                                  return (
+                                    <div className="border border-white/5 bg-black/20 p-4 text-center text-xs font-mono uppercase text-slate-500">
+                                      No hay tarjets disponibles en esta categoría.
+                                    </div>
+                                  );
+                                }
+
+                                return tarjets.map(tarjet => {
+                                  const isEquippedHere = equippedIdInThisSlot === tarjet.id;
+                                  const otherSlotIndex = currentTarjets.indexOf(tarjet.id);
+                                  const isEquippedElsewhere = otherSlotIndex >= 0 && otherSlotIndex !== activeTarjetSlotIndex;
+
+                                  return (
+                                    <div
+                                      key={tarjet.id}
+                                      className={`border p-3 transition-all ${
+                                        isEquippedHere
+                                          ? 'border-emerald-400 bg-emerald-950/20 shadow-[0_0_15px_rgba(52,211,153,0.1)]'
+                                          : isEquippedElsewhere
+                                            ? 'border-amber-500/30 bg-amber-950/10 opacity-80'
+                                            : 'border-white/10 bg-black/40 hover:border-cyan-500/40'
+                                      }`}
+                                    >
+                                      <div className="flex items-start justify-between gap-2">
+                                        <div>
+                                          <span className="text-[11px] font-black uppercase tracking-wider text-slate-100 flex items-center gap-1.5">
+                                            {tarjet.name}
+                                            {isEquippedHere && (
+                                              <span className="inline-block px-1.5 py-0.5 text-[8px] font-bold uppercase tracking-wider bg-emerald-500 text-black">
+                                                Activo
+                                              </span>
+                                            )}
+                                            {isEquippedElsewhere && (
+                                              <span className="inline-block px-1.5 py-0.5 text-[8px] font-bold uppercase tracking-wider bg-amber-500 text-black">
+                                                En S{otherSlotIndex + 1}
+                                              </span>
+                                            )}
+                                          </span>
+                                          <p className="text-[10px] font-mono text-slate-400 leading-snug mt-1">
+                                            {tarjet.description}
+                                          </p>
+                                        </div>
+                                      </div>
+
+                                      {/* Modificadores de disparo si aplican */}
+                                      {tarjet.firePatternModifier && (
+                                        <div className="mt-2.5 grid grid-cols-2 gap-1.5 border-t border-white/5 pt-2 text-[9px] font-mono">
+                                          {tarjet.firePatternModifier.damageMultiplier !== undefined && (
+                                            <div className="flex justify-between items-center bg-black/35 px-1.5 py-0.5">
+                                              <span className="text-slate-500">Daño</span>
+                                              <span className={tarjet.firePatternModifier.damageMultiplier >= 1 ? 'text-emerald-400' : 'text-amber-400'}>
+                                                {tarjet.firePatternModifier.damageMultiplier >= 1 ? '+' : ''}
+                                                {((tarjet.firePatternModifier.damageMultiplier - 1) * 100).toFixed(0)}%
+                                              </span>
+                                            </div>
+                                          )}
+                                          {tarjet.firePatternModifier.spread !== undefined && (
+                                            <div className="flex justify-between items-center bg-black/35 px-1.5 py-0.5">
+                                              <span className="text-slate-500">Dispersión</span>
+                                              <span className={tarjet.firePatternModifier.spread <= 0 ? 'text-emerald-400' : 'text-amber-400'}>
+                                                {tarjet.firePatternModifier.spread > 0 ? '+' : ''}
+                                                {(tarjet.firePatternModifier.spread * 100).toFixed(1)}%
+                                              </span>
+                                            </div>
+                                          )}
+                                          {tarjet.firePatternModifier.lanes !== undefined && (
+                                            <div className="flex justify-between items-center bg-black/35 px-1.5 py-0.5">
+                                              <span className="text-slate-500">Líneas</span>
+                                              <span className="text-cyan-400">
+                                                {tarjet.firePatternModifier.lanes}
+                                              </span>
+                                            </div>
+                                          )}
+                                          {tarjet.firePatternModifier.burstCount !== undefined && (
+                                            <div className="flex justify-between items-center bg-black/35 px-1.5 py-0.5">
+                                              <span className="text-slate-500">Ráfaga</span>
+                                              <span className="text-cyan-400">
+                                                {tarjet.firePatternModifier.burstCount} disp
+                                              </span>
+                                            </div>
+                                          )}
+                                          {tarjet.firePatternModifier.cadenceFrames !== undefined && (
+                                            <div className="flex justify-between items-center bg-black/35 px-1.5 py-0.5">
+                                              <span className="text-slate-500">Cadencia (f)</span>
+                                              <span className="text-cyan-400">
+                                                {tarjet.firePatternModifier.cadenceFrames}
+                                              </span>
+                                            </div>
+                                          )}
+                                        </div>
+                                      )}
+
+                                      {/* Acción de instalación */}
+                                      <div className="mt-3">
+                                        {isEquippedHere ? (
+                                          <div className="text-center py-1.5 border border-emerald-500/20 bg-emerald-500/5 text-[9px] font-black uppercase tracking-[0.16em] text-emerald-300">
+                                            Instalado en este Slot
+                                          </div>
+                                        ) : isEquippedElsewhere ? (
+                                          <button
+                                            type="button"
+                                            onClick={() => handleSelectWeaponTarjet(activeTarjetSlotIndex, tarjet.id)}
+                                            className="w-full border border-amber-400/35 bg-amber-400/10 px-2 py-1.5 text-[9px] font-black uppercase tracking-[0.16em] text-amber-200 transition hover:border-amber-300 hover:bg-amber-400/20 cursor-pointer"
+                                          >
+                                            Intercambiar de Slot
+                                          </button>
+                                        ) : (
+                                          <button
+                                            type="button"
+                                            onClick={() => handleSelectWeaponTarjet(activeTarjetSlotIndex, tarjet.id)}
+                                            className="w-full border border-cyan-400/35 bg-cyan-400/10 px-2 py-1.5 text-[9px] font-black uppercase tracking-[0.16em] text-cyan-200 transition hover:border-cyan-300 hover:bg-cyan-400/20 cursor-pointer"
+                                          >
+                                            Equipar Tarjet
+                                          </button>
+                                        )}
+                                      </div>
+                                    </div>
+                                  );
+                                });
+                              })()}
+                            </div>
+
+                            {/* Información de ayuda en la parte inferior */}
+                            <div className="border border-cyan-500/10 bg-cyan-500/5 p-2 text-[9px] font-mono leading-relaxed text-cyan-200/60">
+                              💡 Al equipar un Tarjet que ya está instalado en otro slot, se intercambiarán automáticamente sus posiciones para mantener la estabilidad del núcleo del arma.
+                            </div>
+                          </motion.div>
+                        )}
+                      </AnimatePresence>
                     )}
                   </div>
                 )}

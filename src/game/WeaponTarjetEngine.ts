@@ -125,6 +125,17 @@ export const WEAPON_TARJETS: Record<string, WeaponTarjetDefinition> = {
     description: 'Tarjet de combate cercano. Reservado para la siguiente fase melee.',
     tags: ['melee', 'reserved'],
   },
+  tarjet_nanoshield_pulse: {
+    id: 'tarjet_nanoshield_pulse',
+    name: 'Pulso de Nanoescudo',
+    kind: 'shield',
+    description: 'Genera un micro-escudo deflectivo al disparar (reduce la dispersión y mitiga recargas a cambio de daño base).',
+    firePatternModifier: {
+      spread: -0.005,
+      damageMultiplier: 0.98,
+    },
+    tags: ['shield', 'defense'],
+  },
 };
 
 export const WEAPON_FRAMES: Record<string, WeaponFrameDefinition> = {
@@ -238,8 +249,8 @@ export function createWeaponFrameConfig(partId?: string | null, installedTarjets
 export function getCompatibleTarjetsForFrame(frame: WeaponFrameDefinition): WeaponTarjetDefinition[] {
   const isMeleeFrame = frame.tags?.includes('melee') ?? false;
   const allowedKinds = isMeleeFrame
-    ? new Set(['payload', 'melee'])
-    : new Set(['payload', 'pattern', 'trajectory']);
+    ? new Set(['payload', 'melee', 'shield'])
+    : new Set(['payload', 'pattern', 'trajectory', 'shield']);
 
   return Object.values(WEAPON_TARJETS).filter(tarjet => allowedKinds.has(tarjet.kind));
 }
@@ -287,6 +298,48 @@ export function cycleWeaponTarjet(
         break;
       }
     }
+  }
+
+  return {
+    weaponFrame: {
+      frameId: frame.id,
+      tarjetSlots: frame.tarjetSlots,
+      installedTarjets: currentTarjets,
+    },
+    weaponTarjets: currentTarjets,
+  };
+}
+
+export function installWeaponTarjet(
+  config: Pick<RobotConfig, 'parts' | 'weaponFrame' | 'weaponTarjets'>,
+  slotIndex: number,
+  tarjetId: WeaponTarjetId,
+): { weaponFrame: WeaponFrameConfig; weaponTarjets: WeaponTarjetId[] } {
+  const frame = resolveWeaponFrame(config) ?? getWeaponFrameForPart(config.parts?.weapon) ?? WEAPON_FRAMES.part_blaster;
+  const compatible = getCompatibleTarjetsForFrame(frame);
+  
+  if (!compatible.some(tarjet => tarjet.id === tarjetId)) {
+    const currentTarjets = fillTarjetSlots(frame, resolveWeaponTarjetIds(config, frame));
+    return {
+      weaponFrame: {
+        frameId: frame.id,
+        tarjetSlots: frame.tarjetSlots,
+        installedTarjets: currentTarjets,
+      },
+      weaponTarjets: currentTarjets,
+    };
+  }
+
+  const currentTarjets = fillTarjetSlots(frame, resolveWeaponTarjetIds(config, frame));
+  const safeSlotIndex = Math.max(0, Math.min(frame.tarjetSlots - 1, slotIndex));
+
+  const existingSlotIndex = currentTarjets.indexOf(tarjetId);
+  if (existingSlotIndex >= 0 && existingSlotIndex !== safeSlotIndex) {
+    const temp = currentTarjets[safeSlotIndex];
+    currentTarjets[safeSlotIndex] = tarjetId;
+    currentTarjets[existingSlotIndex] = temp;
+  } else {
+    currentTarjets[safeSlotIndex] = tarjetId;
   }
 
   return {
