@@ -22,7 +22,7 @@ export const getDamageBreakdown = (robot: RobotState): StatBreakdown => {
 
   const trauma = robot.trauma || 0;
   if (trauma > 0) {
-    factors.push({ name: 'Trauma Residual', value: -trauma * 0.5, type: 'penalty' });
+    factors.push({ name: 'Sobrecarga de Estrés', value: Math.min(2.5, trauma * 0.25), type: 'bonus' });
   }
 
   const total = Math.max(1, factors.reduce((acc, f) => acc + f.value, 0));

@@ -1,5 +1,5 @@
 import { AIContext, LogicChain, AdaptiveWeights, DecisionLog, ConfidenceMetrics, BaseAbility, AbilityContextSnapshot } from '../types';
-import { AVAILABLE_ABILITIES } from './AbilityPool';
+import { getAbilityPoolForLoadout } from './AbilityPool';
 
 interface ActionCandidate {
   chain?: LogicChain;
@@ -16,6 +16,7 @@ export class AdaptiveDecider {
   
   private readonly LEARNING_RATE = 0.1;
   private readonly CONFIDENCE_THRESHOLD = 0.65;
+  private readonly ABILITY_CONFIDENCE_THRESHOLD = 0.34;
   private readonly AUTONOMOUS_THRESHOLD = 0.85;
 
   private pendingActions: Map<string, { actionKey: string, context: AIContext, timestamp: number }> = new Map();
@@ -85,14 +86,18 @@ export class AdaptiveDecider {
   private matchAbilityContext(tags: string[], context: AbilityContextSnapshot, isEnemyVisible: boolean): number {
       let match = 0;
       
-      if (tags.includes('survival') && context.hpPercent < 0.4) match += 0.4;
-      if (tags.includes('burst') && isEnemyVisible && context.avgEnemyDist < 300) match += 0.4;
+      if (tags.includes('survival') && context.hpPercent < 0.7) match += 0.2;
+      if (tags.includes('survival') && context.hpPercent < 0.4) match += 0.35;
+      if (tags.includes('burst') && isEnemyVisible && context.avgEnemyDist < 450) match += 0.25;
+      if (tags.includes('burst') && isEnemyVisible && context.avgEnemyDist < 260) match += 0.25;
       if (tags.includes('flank') && context.targetBehindWall) match += 0.5;
-      if (tags.includes('anti-swarm') && context.enemyCount > 1) match += 0.5;
-      if (tags.includes('stealth') && context.hpPercent < 0.3 && context.enemyCount >= 1) match += 0.5;
-      if (tags.includes('utility') && context.hpPercent < 0.6) match += 0.3;
-      if (tags.includes('control') && context.avgEnemyDist < 200 && context.enemyCount >= 1) match += 0.4;
-      if (tags.includes('mobility') && context.avgEnemyDist > 400 && isEnemyVisible) match += 0.4;
+      if (tags.includes('anti-swarm') && context.enemyCount > 1) match += 0.35;
+      if (tags.includes('stealth') && context.enemyCount >= 1 && (context.hpPercent < 0.55 || context.avgEnemyDist < 220)) match += 0.35;
+      if (tags.includes('utility') && context.hpPercent < 0.85) match += 0.22;
+      if (tags.includes('control') && context.avgEnemyDist < 360 && context.enemyCount >= 1) match += 0.28;
+      if (tags.includes('control') && context.avgEnemyDist < 200 && context.enemyCount >= 1) match += 0.22;
+      if (tags.includes('mobility') && isEnemyVisible && context.avgEnemyDist > 220) match += 0.28;
+      if (tags.includes('mobility') && context.isPinned) match += 0.25;
 
       return Math.min(1.0, match);
   }
@@ -104,7 +109,8 @@ export class AdaptiveDecider {
     cooldowns: Record<string, number>,
     isEnemyVisible: boolean,
     availableChains: LogicChain[], 
-    isAutonomousMode: boolean
+    isAutonomousMode: boolean,
+    robotAbilities?: string[]   // IDs de habilidades desbloqueadas por piezas
   ): { chain?: LogicChain, ability?: BaseAbility } | null {
     const candidates: ActionCandidate[] = [];
 
@@ -136,7 +142,11 @@ export class AdaptiveDecider {
     }
 
     // Evaluate New Individual Abilities (OVR pool)
-    for (const ability of AVAILABLE_ABILITIES) {
+    // Solo evaluar habilidades que el robot tiene desbloqueadas por sus piezas.
+    // Si robotAbilities no está definido (robot sin piezas), usar todas las habilidades base.
+    const abilityPool = getAbilityPoolForLoadout(robotAbilities);
+
+    for (const ability of abilityPool) {
       if (cooldowns[ability.id] && cooldowns[ability.id] > 0) continue; // On cooldown
       if (abilityContext.ovrPercent * 100 < ability.ovrCost) continue; // Not enough OVR
 
@@ -144,11 +154,13 @@ export class AdaptiveDecider {
       const equipmentSynergy = 1.0; // Base multiplier, could be extended later
       const experienceWeight = this.weights[ability.id] || 0;
       
-      const riskPenalty = (1 - abilityContext.ovrPercent) * 0.02; // Steeper penalty for abilities
+      const readinessBonus = abilityContext.ovrPercent >= 0.85 ? 0.14 : abilityContext.ovrPercent >= 0.5 ? 0.07 : 0;
+      const pressureBonus = abilityContext.isPinned ? 0.12 : 0;
+      const costPenalty = ability.ovrCost / 1000;
       
-      let abilityScore = (contextMatch * equipmentSynergy) + experienceWeight - (ability.ovrCost * riskPenalty);
+      const abilityScore = (contextMatch * equipmentSynergy) + readinessBonus + pressureBonus + experienceWeight - costPenalty;
       
-      if (abilityScore > this.CONFIDENCE_THRESHOLD) {
+      if (contextMatch > 0.12 && abilityScore > this.ABILITY_CONFIDENCE_THRESHOLD) {
          candidates.push({ ability, score: abilityScore, confidence: 1, isAutonomous: true });
       }
     }

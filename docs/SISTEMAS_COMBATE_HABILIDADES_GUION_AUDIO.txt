@@ -1,0 +1,277 @@
+Explicacion completa del documento Sistemas de Combate, Habilidades y Organismos de AutoBattler IA.
+
+Este audio resume y explica, con detalle, que contiene el documento de sistemas de combate del proyecto. La idea principal del documento es ordenar todo lo que ya existe programado en el juego: habilidades, combos, ataques, equipamiento, clases, organos sinteticos, doctrinas, protocolos de comportamiento y el debug de habilidades.
+
+Primero, la estructura general.
+
+El juego no funciona con una sola capa de reglas. Funciona como un ecosistema de capas conectadas. La primera capa es la clase base. La clase define la identidad inicial de la unidad: cuanta vida tiene, que tan rapido se mueve, cuanto dano hace, que tanta agresividad tiene, cuanta evasion posee y que piezas iniciales trae.
+
+La segunda capa es el equipamiento. El equipamiento se divide en piezas, normalmente arma, movimiento y sistema. Cada pieza puede entregar estadisticas, habilidades activas y habilidades pasivas. Esto es importante porque dos unidades pueden ser de una clase parecida, pero comportarse de forma distinta si llevan piezas diferentes.
+
+La tercera capa son los organos sinteticos. Los organos son una capa biologica y conductual. No solo cambian numeros; tambien cambian prioridad de objetivos, rol tactico, forma de moverse y efectos especiales. Por ejemplo, un organo vampirico convierte a la unidad en un depredador que busca rematar enemigos heridos, mientras que una matriz medica la empuja hacia soporte y proteccion.
+
+La cuarta capa son las habilidades activas. Estas son acciones concretas con coste de OVR, cooldown y duracion. Algunas son instantaneas, como disparar una rafaga cinetica. Otras duran en el tiempo, como el escudo de fase, la reparacion de emergencia o el overclock.
+
+La quinta capa son los canales de habilidad. Aqui viven los efectos que no terminan en un solo instante. Por ejemplo, una reparacion que cura durante muchos frames, un escudo que se va agotando, un campo gravitacional que atrae proyectiles, o un camuflaje que dura hasta que se rompe.
+
+La sexta capa son las sinergias. Una sinergia ocurre cuando una habilidad se usa poco despues de otra habilidad compatible. Por ejemplo, si primero usas sigilo y luego haces un salto o dash, se puede activar Protocolo de Emboscada. Si primero creas un campo de control y luego lanzas una rafaga, se puede activar Implosion Controlada.
+
+La septima capa son los combos basicos. Estos no son las mismas habilidades activas del pool. Son secuencias simples que el cerebro de la unidad puede sintetizar: disparar, hacer dash, retirarse, activar escudo, usar EMP o flanquear.
+
+La octava capa son las doctrinas. Las doctrinas son patrones emergentes aprendidos de combate real. El juego observa lo que hizo una unidad, si mato enemigos, si sobrevivio, si causo disrupcion, y puede guardar esa secuencia como una doctrina legendaria o una catastrofe.
+
+Finalmente esta la capa de ataques y proyectiles. Aqui se resuelve el dano, la perforacion, los escudos, los reflejos, los obstaculos, los efectos de proyectil y el aprendizaje por impacto.
+
+Ahora pasemos a las habilidades activas implementadas.
+
+Salto Temporal, con ID temporal shift, cuesta 60 de OVR y tiene cooldown 600. Mueve la unidad 120 pixeles hacia el angulo objetivo, la vuelve invulnerable por 12 frames y deja afterimages visuales. Es una habilidad de movilidad y supervivencia.
+
+Barrera de Fase, con ID phase barrier, cuesta 50 de OVR y tiene cooldown 500. Activa un escudo de fase con 100 puntos de escudo durante 150 frames. Si el escudo se rompe por dano de proyectil, devuelve 30 de OVR. Esta habilidad ya esta implementada como defensa real contra proyectiles.
+
+Reparacion de Emergencia, con ID emergency repair, cuesta 60 de OVR y tiene cooldown 1500. Es una habilidad canalizada. Inicia un canal de 180 frames y cura 2 puntos de vida por frame mientras dura. Esta marcada como interrumpible por golpe, asi que conceptualmente es poderosa, pero vulnerable.
+
+Furia Adaptativa, con ID adaptive fury, cuesta 10 de OVR y tiene cooldown 300. Si la unidad tiene menos de 30 por ciento de vida, activa furia durante 300 frames y reduce el cooldown del arma cada frame. Si la unidad no esta suficientemente herida, la habilidad no entra en furia y devuelve el coste de OVR.
+
+Pulso EMP, con ID emp pulse, cuesta 30 de OVR y tiene cooldown 600. Aplica un empuje radial y aturde enemigos en un radio de 150 pixeles durante 90 frames. Sirve como control y anti enjambre.
+
+Pozo de Gravedad, con ID gravity well, cuesta 70 de OVR y tiene cooldown 800. Activa un campo durante 90 frames. Ese campo atrae unidades y proyectiles dentro de 200 pixeles hacia el lanzador. Es una herramienta fuerte de control espacial.
+
+Campo de Ralentizacion, con ID slow field, cuesta 30 de OVR y tiene cooldown 600. Cuando se activa, aplica ralentizacion por 180 frames a enemigos dentro de 200 pixeles. La nota importante es que el slow principal se aplica en el momento del lanzamiento. Si queremos que sea un campo persistente real, habria que hacer que siga aplicando ralentizacion a enemigos que entren despues.
+
+Rafaga Cinetica, con ID kinetic burst, cuesta 80 de OVR y tiene cooldown 700. Dispara un proyectil gauss muy rapido, con dano 35, velocidad 25, radio 6 y una perforacion. Es una habilidad ofensiva directa.
+
+Sobrecarga Cinetica, con ID kinetic overload, cuesta 50 de OVR y tiene cooldown 1200. Durante 120 frames multiplica el dano del disparo por 2.5 y agranda el proyectil. Es una ventana corta de dano explosivo.
+
+Salto Cuantico, con ID quantum leap, cuesta 60 de OVR y tiene cooldown 450. Teletransporta cerca o detras del objetivo, si existe, y emite una onda de choque de 120 pixeles. Es movilidad ofensiva con control.
+
+Camuflaje Termico, con ID thermal camo, cuesta 35 de OVR y tiene cooldown 800. Oculta la unidad durante 240 frames. Se rompe al disparar o al ser interrumpido. Funciona como preparacion de emboscada.
+
+Parto de Drones, con ID spawn progeny, cuesta 50 de OVR y tiene cooldown 1800. Es canalizada. Tras 60 frames genera 3 drones temporales. Esta habilidad conecta muy bien con la fantasia de colmena o enjambre.
+
+Resonancia Colmena, con ID bio resonance, cuesta 20 de OVR y tiene cooldown 600. Activa un estado resonante durante 300 frames. Tambien funciona como disparador de la sinergia Pulso de Colmena.
+
+Sobrecarga de Propulsores, con ID dash burst, cuesta 40 de OVR y tiene cooldown 400. Hace un dash de 18 frames y entrega 8 frames de invulnerabilidad inicial. Es una habilidad de escape, entrada o reposicionamiento.
+
+Salto Aracnido, con ID climb jump, cuesta 30 de OVR y tiene cooldown 250. Mueve la unidad 90 pixeles hacia el angulo objetivo e inicia un dash corto. Pertenece a la fantasia de patas aracnidas y flanqueo.
+
+Nova de Plasma, con ID plasma nova, cuesta 40 de OVR y tiene cooldown 500. Dispara un proyectil de plasma lento, con dano 30, velocidad 5 y radio 10. Es mas pesado y visual que un disparo normal.
+
+Escudo Estatico, con ID stasis shield, cuesta 35 de OVR y tiene cooldown 700. Activa un escudo estatico de 60 HP durante 120 frames. Absorbe dano hasta agotarse o expirar.
+
+Campo de Sigilo, con ID stealth field, cuesta 50 de OVR y tiene cooldown 600. Oculta la unidad durante 300 frames. Internamente usa el mismo estado de camuflaje que el camuflaje termico, pero dura mas.
+
+Nanorreparacion, con ID nano repair, cuesta 40 de OVR y tiene cooldown 450. Durante 180 frames cura aliados cercanos en un radio de 150 pixeles. Cura 1.5 puntos cada 3 frames. Es la habilidad central de soporte.
+
+Sobrecarga de Red, con ID overclock, cuesta 50 de OVR y tiene cooldown 900. Durante 240 frames reduce el cooldown del arma y de las habilidades. Es una habilidad de tempo, porque permite actuar mas seguido.
+
+Tambien existen alias de habilidades. Esto significa que nombres antiguos se convierten a nombres nuevos. Phase shift se convierte en Barrera de Fase. Invisibility se convierte en Campo de Sigilo. Assassin strike se convierte en Rafaga Cinetica. Area heal se convierte en Nanorreparacion. Nano shield se convierte en Escudo Estatico. EMP blast se convierte en Pulso EMP. Repair drone se convierte en Nanorreparacion. Stealth dash se convierte en Sobrecarga de Propulsores.
+
+Hay una nota muy importante: life drain aparece como habilidad concedida por el Reactor Vampirico, pero no existe como habilidad activa ejecutable. Hoy su efecto real vive como pasiva: el organo vampirico cura al matar. Entonces debemos decidir mas adelante si life drain queda como pasiva oficial o si se convierte en una habilidad activa de drenaje.
+
+Ahora las sinergias.
+
+La primera sinergia es Implosion Controlada. Para activarla, primero debe ocurrir Pozo de Gravedad o Campo de Ralentizacion. Despues debe dispararse Rafaga Cinetica o Nova de Plasma. El resultado es dano de area en torno al objetivo o al lanzador, con radio 230. Hace 18 de dano si el disparador fue Rafaga Cinetica, o 14 si fue plasma. Ademas aumenta la entropia de los enemigos afectados.
+
+La segunda sinergia es Protocolo de Emboscada. Primero debe ocurrir Camuflaje Termico o Campo de Sigilo. Despues debe entrar Salto Cuantico, Sobrecarga de Propulsores o Salto Aracnido. El efecto es muy claro: entrega 18 de OVR, reinicia el cooldown del arma y activa un temporizador de emboscada durante 180 frames. El siguiente disparo recibe multiplicador de dano 1.35 y aparece el texto Golpe Fantasma.
+
+La tercera sinergia es Contra Pulso. Primero debe estar Barrera de Fase o Escudo Estatico. Despues se usa Pulso EMP. El resultado es un contraataque defensivo que empuja enemigos en 180 pixeles y les agrega penalizacion de cooldown.
+
+La cuarta sinergia es Pulso de Colmena. Primero se usa Nanorreparacion o Reparacion de Emergencia. Despues se activa Resonancia Colmena. El resultado cura aliados cercanos por 16 HP en radio 180 y aumenta su moral. Esta es la sinergia central de soporte colectivo.
+
+La quinta sinergia es Lanza Roja. Primero debe ocurrir Furia Adaptativa u Overclock. Despues se activa Sobrecarga Cinetica. El resultado es un proyectil rojo especial con velocidad 22 y dano basado en el dano base del robot multiplicado por 1.8.
+
+Ahora los combos basicos.
+
+Los combos basicos son secuencias generadas por el cerebro de la unidad. No son habilidades equipadas como tal, sino pequenas acciones tacticas.
+
+Shoot cuesta 5 de OVR y dispara el arma normal si el cooldown lo permite.
+
+Dash cuesta 15 de OVR y hace un movimiento lateral rapido durante 18 frames.
+
+Retreat cuesta 10 de OVR y hace un dash corto alejandose del objetivo durante 14 frames.
+
+Shield cuesta 25 de OVR y activa invulnerabilidad temporal y un escudo de roca durante 60 frames. Este estado puede reflejar proyectiles.
+
+EMP cuesta 30 de OVR y emite un pulso radial menor, con radio 120 y fuerza 6.
+
+Flank cuesta 10 de OVR y hace un dash lateral de flanqueo durante 20 frames, alternando direccion.
+
+El sistema genera combos segun el chasis. El chasis pesado puede disparar, usar escudo, EMP y retirarse. El chasis ligero puede disparar, hacer dash, flanquear, retirarse y usar EMP. El chasis standard puede usar todas las acciones basicas.
+
+El sintetizador genera entre 5 y 8 combos por clase. Cada combo tiene 2 o 3 pasos, con coste maximo de 70 OVR. Evita combinaciones incoherentes como escudo mas dash o retirada mas flanqueo.
+
+Algunos patrones reciben nombres especiales. Flank mas shoot crea Emboscada Tactica. Shield mas shoot crea Contraataque Blindado. EMP mas shoot crea Ejecucion EMP. Dash mas shoot crea Asalto Relampago.
+
+Ahora los ataques y proyectiles.
+
+El disparo normal depende del arma equipada. El blaster tiene velocidad aproximada 10 y sirve como disparo estandar. Puede tener disparo extra si la pieza posee rapid fire.
+
+El plasma tiene velocidad aproximada 6. Es mas lento y pesado. Se usa en Nova de Plasma y en piezas de plasma.
+
+El gauss tiene velocidad aproximada 16. Es rapido y puede perforar si la pieza tiene la pasiva gauss pierce.
+
+El proyectil cinetico especial sale de Rafaga Cinetica. Tiene velocidad 25, dano 35 y una perforacion.
+
+La Lanza Roja sale de la sinergia del mismo nombre. Tiene velocidad 22 y dano escalado por el dano base.
+
+Los modificadores de dano ya activos son varios. Sobrecarga Cinetica multiplica el dano por 2.5. Shadow Strike aumenta el dano en 50 por ciento si la unidad esta oculta. Protocolo de Emboscada multiplica por 1.35. La sobrecarga de estres puede mejorar dano, punteria, escudo o evasion segun la firma de la unidad. Resonancia, prestigio y trauma acumulado tambien pueden sumar bonificaciones narrativas y de progreso.
+
+En defensa, hay muchas respuestas a proyectiles. La invulnerabilidad puede reflejar proyectiles. La Barrera de Fase absorbe dano y devuelve OVR al romperse. El Escudo Estatico absorbe dano hasta agotarse. Las Placas Quitinosas reducen el dano de proyectil recibido en 18 por ciento. Los estados fantasma, glitch u organo espectral pueden esquivar proyectiles. La compatibilidad de colmena puede repartir 50 por ciento del dano hacia un aliado conectado cercano. Los obstaculos pueden bloquear proyectiles. Y la perforacion permite que un proyectil atraviese al primer objetivo, reduzca su dano a 72 por ciento y siga activo.
+
+Ahora el equipamiento.
+
+Las piezas son la base para diferenciar unidades. En movimiento tenemos Orugas Pesadas, Propulsores, Patas Aracnidas y Propulsor Cuantico.
+
+Orugas Pesadas dan velocidad 0.36 y radio 9. Entregan la pasiva Modo Tanque. Al disparar, la unidad puede activar un escudo estatico menor de 18 HP durante 55 frames. Esto refuerza la fantasia de tanque lento y firme.
+
+Propulsores dan velocidad 0.84 y radio 5. Entregan la habilidad Sobrecarga de Propulsores, es decir, dash con invulnerabilidad breve.
+
+Patas Aracnidas dan velocidad 0.75 y radio 6. Entregan Salto Aracnido, para movilidad tactica y flanqueo.
+
+Propulsor Cuantico da velocidad 1.2 y radio 6. Entrega Salto Cuantico, un teletransporte ofensivo con onda de choque.
+
+En armas tenemos Blaster Ligero, Hoja Asesina, Canon de Plasma, Rifle Gauss y Canon Cinetico.
+
+Blaster Ligero da dano 10 y cooldown 25. Su pasiva rapid fire tiene 25 por ciento de probabilidad de disparo extra al 70 por ciento de dano.
+
+Hoja Asesina da dano 45 y cooldown 100. Su pasiva shadow strike hace que, si la unidad ataca oculta, haga 50 por ciento mas dano.
+
+Canon de Plasma da dano 16 y cooldown 45. Entrega Nova de Plasma.
+
+Rifle Gauss da dano 25 y cooldown 80. Entrega la pasiva gauss pierce, que agrega una perforacion a los disparos normales.
+
+Canon Cinetico da dano 35 y cooldown 60. Entrega Rafaga Cinetica.
+
+En sistemas tenemos Radar Tactico, Nucleo de Estasis, Modulo de Camuflaje, Colmena Nanobot, Overclocker, Nucleo Crono, Proyector Gravitacional y Escudo de Fase.
+
+Radar Tactico entrega 80 de vida y la pasiva tactical vision. Hoy su efecto real es aumentar el rango de vision en 110. La descripcion sugiere vision tras muros, pero eso todavia no esta implementado como tal.
+
+Nucleo de Estasis entrega 120 de vida y Escudo Estatico.
+
+Modulo de Camuflaje entrega velocidad extra, reduce radio y entrega Campo de Sigilo.
+
+Colmena Nanobot entrega 50 de vida y Nanorreparacion.
+
+Overclocker entrega 100 de vida y Sobrecarga de Red.
+
+Nucleo Crono entrega 150 de vida, 0.3 de evasion y Salto Temporal.
+
+Proyector Gravitacional entrega 200 de vida, 0.2 de agresividad y Pozo de Gravedad.
+
+Escudo de Fase entrega 180 de vida y Barrera de Fase.
+
+Tambien existe un catalogo antiguo. Algunos IDs viejos se convierten a piezas modernas. Por ejemplo, armas rapidas o balanceadas se convierten a Blaster. Arma pesada se convierte a Gauss. Movimiento de orugas se convierte a Orugas Pesadas. Piernas se convierte a Patas Aracnidas. Propulsores antiguos se convierten a Propulsores modernos.
+
+Los chips antiguos siguen declarados. Chip de escudo de energia da vida y modificador de escudo. Chip EMP mejora dano, reduce cooldown y agrega EMP. Chip dash mejora velocidad y agrega dash. Pero estos chips pertenecen mas al sistema antiguo de modificadores que al sistema moderno de piezas.
+
+Hay una nota importante: part volatile core aparece en el catalogo, pero no esta en la base principal de piezas. Entonces todavia no es una pieza moderna completa.
+
+Ahora las clases base.
+
+Tanque Pesado usa Nucleo de Estasis, Rifle Gauss y Orugas Pesadas. Sus habilidades resultantes son Escudo Estatico, Gauss Pierce y Modo Tanque. En juego se comporta como unidad lenta, resistente, con proyectiles perforantes y escudos.
+
+Agil Francotirador usa Escudo de Fase, Blaster Ligero y Propulsores. Sus habilidades resultantes son Barrera de Fase, Sobrecarga de Propulsores y Rapid Fire. En juego tiene mucha evasion, movilidad, barrera fuerte y disparos extra ocasionales.
+
+Sombra Acechante usa Modulo de Camuflaje, Hoja Asesina y Patas Aracnidas. Sus habilidades resultantes son Campo de Sigilo, Salto Aracnido y Shadow Strike. En juego esta clase se oculta, salta, busca ventanas de emboscada y golpea muy fuerte.
+
+Unidad de Rescate usa Colmena Nanobot, Blaster Ligero y Patas Aracnidas. Sus habilidades resultantes son Nanorreparacion, Salto Aracnido y Rapid Fire. En juego funciona como soporte movil que puede curar y aun participar en combate.
+
+Unidad Estandar usa Radar Tactico, Canon de Plasma y Patas Aracnidas. Sus habilidades resultantes son Nova de Plasma, Salto Aracnido y Tactical Vision. En juego es hibrida, con vision extendida, plasma, salto y comportamiento adaptable.
+
+Ahora los organos sinteticos.
+
+Reactor Vampirico es un organo depredador. Convierte a la unidad en brawler que busca enemigos con poca vida. Da mas agresividad y dano. Al matar, cura 15 por ciento de la vida maxima. Concede life drain, pero hoy life drain no es una habilidad activa, sino una fantasia pasiva representada por la curacion al matar.
+
+Nodo Berserk es un organo berserker. Da mucha agresividad y dano, pero baja evasion. Cuando la unidad recibe golpes puede entrar en cascada berserker, moverse mas agresiva y dejar de retirarse. Es el organo para unidades que quieren pelear de frente y convertir dano recibido en presion.
+
+Matriz Medica es un organo de soporte. Baja agresividad, aumenta vida y autopreservacion. Puede usar Nanorreparacion, orbitar aliados heridos y emitir pulsos medicos pasivos. Es el organo para unidades que cuidan al grupo.
+
+Ocular Espectral es un organo fantasma. Aumenta evasion y vision. Hace que la unidad busque amenazas altas, actue mas como sniper y tenga mejor probabilidad de esquivar proyectiles. Es ideal para unidades de lectura tactica y supervivencia fina.
+
+Placas Quitinosas es un organo defensivo. Aumenta vida, evasion y autopreservacion. Reduce el dano de proyectiles en 18 por ciento. Tiende a retirarse antes. Es una pieza organica para tanques o brawlers resistentes.
+
+Enjambre Neumatico es un organo colectivo. Concede Parto de Drones y mejora la fantasia de colmena. La unidad busca enemigos aislados, actua como flanker y, al morir, libera 3 drones temporales durante unos 8 segundos.
+
+Inyector de Entropia es un organo entropico y prohibido. Da mucha agresividad, evasion y dano. Funciona como disruptor que busca grupos. Su movimiento es caotico y produce drift entropico periodico. Es poderoso, pero deberia sentirse inestable y peligroso.
+
+Nucleo Adaptativo es un organo defensivo y adaptable. Aumenta la energia maxima en 50. Tambien mejora la regeneracion pasiva de OVR. Es un organo para unidades que quieren usar habilidades con mas frecuencia.
+
+Tallos Sensoriales es un organo colectivo de lectura tactica. Aumenta vision y comparte deteccion con aliados cercanos. Sirve para francotiradores, unidades de soporte tactico o formaciones de colmena.
+
+Generador de Esporas es un organo parasitario. Concede Parto de Drones. Cuando recibe impactos puede crear una nube de esporas que ralentiza enemigos cercanos. Tambien absorbe muertes cercanas para curarse y ganar OVR.
+
+Ahora las doctrinas emergentes.
+
+Las doctrinas no son habilidades fijas. Son recuerdos tacticos que nacen de combate real. El sistema registra acciones recientes: que habilidad se uso, en que momento, con que estado emocional, con cuanta entropia y contra cuantos enemigos. Luego evalua si la secuencia produjo algo relevante.
+
+Si una unidad logra dos o mas bajas, mucha agresion o mucha disrupcion, el sistema puede guardar una doctrina legendaria. Esa doctrina recibe peso positivo. Si una unidad muere, no mata a nadie y recibe mucho dano, el sistema puede registrar una catastrofe. Esa doctrina recibe peso negativo.
+
+El sistema tambien interpreta intenciones. Teleport, dash o blink se leen como engage. Shockwave, EMP o quake se leen como disrupt. Slam, plasma o blaster se leen como execute. Shoot y flank se leen como harass. Retreat y dodge se leen como escape. Defend y shield se leen como protect. Overload se lee como sacrifice.
+
+Las doctrinas pueden recibir etiquetas como legend, catastrophe, berserker, disruptor, martir, evasivo o asalto choque. Esto es importante porque convierte los combates en historia del ecosistema, no solo en numeros.
+
+Ahora los protocolos de comportamiento y firmas cognitivas.
+
+Los protocolos implementados son MELEE, SUPPORT, SUMMONER, PARASITE y SURVIVALIST.
+
+MELEE permite cargar hacia el objetivo si esta cerca y hay linea de vision.
+
+SUPPORT cura al aliado herido mas cercano dentro de 250 pixeles.
+
+SUMMONER puede generar micro drones si no hay demasiadas unidades en arena.
+
+PARASITE puede drenar dano pequeno y aumentar entropia del enemigo si esta cerca.
+
+SURVIVALIST prioriza retirada y evasion si la vida baja demasiado.
+
+Tambien hay protocolos definidos pero no conectados completamente: STALKER, GUARDIAN y SPLITTER. Estan en el vocabulario del proyecto, pero todavia necesitan conducta modular clara. STALKER deberia ser acecho persistente. GUARDIAN deberia ser proteccion persistente. SPLITTER deberia tener una mecanica real de division o duplicacion.
+
+Las firmas cognitivas visibles tambien alteran el movimiento. ORBITAL tiende a circular alrededor del objetivo. BERSERK carga de forma mas directa y agresiva. GLITCHED crea comportamiento de desvio o ghost, y ahora encaja mejor como esquiva o confusion en vez de penalizacion permanente. COLLECTIVE se mueve con mas cohesion y lectura de grupo.
+
+Ahora la seleccion automatica de habilidades.
+
+La IA decide usar habilidades mirando el contexto. Revisa OVR disponible, cooldown, enemigos visibles, distancia, vida actual y tags de cada habilidad.
+
+Las habilidades con tag survival se usan cuando la vida esta bajo presion o el enemigo es peligroso. Burst se usa cuando hay enemigo visible y a rango de ataque. Flank se usa cuando conviene rodear o hay obstaculos. Anti swarm se usa cuando hay mas de un enemigo. Stealth se usa cuando hay enemigo cercano o la unidad esta vulnerable. Utility se usa cuando hay vida que recuperar o una ventaja general que ganar. Control se usa cuando el enemigo esta a distancia media o corta y puede ser interrumpido. Mobility se usa cuando hay objetivo visible pero hace falta cerrar distancia o escapar de presion.
+
+Hay una nota tecnica de diseno: si una unidad no tiene lista de habilidades definida, el sistema puede considerar todo el pool como fallback. Para que cada unidad se sienta distinta en juego normal, lo correcto es que las piezas entreguen una lista concreta de habilidades.
+
+Ahora el debug de habilidades.
+
+El dashboard tiene un panel de Debug de Habilidades. Este panel sirve para probar habilidades en combate real. Modo OVR real respeta OVR y cooldown reales. Modo OVR libre fuerza OVR y limpia cooldown para probar sin esperar. El filtro Todas muestra todas las habilidades disponibles del pool. El filtro Equipo muestra solo las habilidades equipadas por la unidad seleccionada. El historial registra si la habilidad se disparo bien o si fallo.
+
+Este panel es muy importante porque permite juzgar sensacion real. Una habilidad puede estar programada, pero necesitamos verla en combate para saber si se entiende, si se nota, si se siente poderosa, si rompe el ritmo o si necesita balance.
+
+Finalmente, los puntos a ordenar o mejorar.
+
+Primero, life drain. Hoy esta concedida por el organo vampirico, pero no es habilidad activa. Hay que decidir si queda como pasiva oficial o si se convierte en una habilidad activa de drenaje.
+
+Segundo, part volatile core. Aparece en el catalogo, pero no en la base moderna de piezas. Hay que integrarla o retirarla.
+
+Tercero, tactical vision. La descripcion sugiere ver tras muros, pero el efecto real es aumentar rango de vision. Hay que cambiar el texto o implementar vision especial.
+
+Cuarto, slow field. Hoy ralentiza a enemigos presentes al activarse, pero no parece reaplicar a enemigos nuevos que entren al campo. Si queremos que sea campo real, debe aplicar slow durante todo el temporizador.
+
+Quinto, los protocolos STALKER, GUARDIAN y SPLITTER. Estan definidos, pero falta conducta completa. Hay que convertirlos en comportamientos reales o sacarlos del vocabulario activo.
+
+Sexto, el catalogo antiguo. Algunos IDs viejos se convierten a piezas modernas. Podemos mantener una tabla de conversion o migrar completamente la tienda al sistema nuevo.
+
+Septimo, clases y piezas. Las clases funcionan mejor si cada slot de unidad conserva su propio loadout. Esto conecta con la idea de que comprar una nave nueva debe agregar una unidad nueva unica, no reemplazar la anterior.
+
+Como lectura jugable final, el documento propone fantasias claras.
+
+Un tanque defensivo deberia usar Orugas, Gauss, Estasis y Placas Quitinosas. El resultado esperado es aguantar, perforar, bloquear dano y avanzar lento.
+
+Un asesino sigiloso deberia usar Camuflaje, Hoja Asesina y Patas Aracnidas. El resultado es ocultarse, saltar, golpear fuerte y buscar ventanas de emboscada.
+
+Un medico de colmena deberia usar Nanobots, Matriz Medica y Bio Resonancia. El resultado es curar, acompanar aliados y activar Pulso de Colmena.
+
+Un depredador vampirico deberia usar Reactor Vampirico y un arma de alto dano. El resultado es rematar objetivos debiles y curarse al matar.
+
+Un disruptor entropico deberia usar Inyector de Entropia junto con EMP, gravedad o esporas. El resultado es romper formaciones, ralentizar, empujar o arrastrar enemigos.
+
+Un francotirador espectral deberia usar Ocular Espectral junto con Gauss o Radar. El resultado es ver mas lejos, priorizar amenazas y esquivar mejor.
+
+En resumen: el documento muestra que AutoBattler IA ya tiene una base muy rica. Las habilidades estan implementadas. Las sinergias existen. Las piezas ya diferencian unidades. Los organos cambian comportamiento. Las doctrinas convierten el combate en memoria. Lo que falta ahora no es inventar desde cero, sino ordenar, balancear y conectar mejor las fantasias para que el jugador entienda que esta creando una unidad unica, no solo subiendo numeros.
+
+La siguiente buena direccion seria elegir tres fantasias principales, por ejemplo tanque defensivo, asesino sigiloso y medico de colmena, y pulirlas hasta que sean totalmente claras en el Vivero, en el equipamiento y en la arena.

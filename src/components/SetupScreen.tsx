@@ -1,26 +1,43 @@
 import React, { useState, useEffect, useMemo, useRef } from 'react';
-import { 
-  Plus, Play, Info, Trash2, Copy, Save, X, Cpu, 
-  Zap, Crosshair, BarChart3, Terminal, Activity, 
-  Dna, Microscope, AlertTriangle, ShieldCheck, Layers
+import {
+  Plus, Play, Info, Trash2, Copy, Save, X, Cpu,
+  Zap, Crosshair, BarChart3, Terminal, Activity,
+  Dna, Microscope, AlertTriangle, ShieldCheck, Layers, Database
 } from 'lucide-react';
 import { motion, AnimatePresence } from 'framer-motion';
 import { RobotConfig, RobotState } from '../types';
-import { SHOP_CATALOG, PROTECTIONS, WEAPONS, MOVEMENTS } from '../constants';
+import { ROBOT_CONFIGS, SHOP_CATALOG, PROTECTIONS, WEAPONS, MOVEMENTS } from '../constants';
 import { UnitIdentity, UnitIdentityManager, TRAIT_CATALOG } from '../utils/UnitIdentityManager';
-import { 
-  ViveroLogEntry, 
-  generateViveroLog, 
+import {
+  ViveroLogEntry,
+  generateViveroLog,
   computeViveroState
 } from '../utils/NarrativeEngine';
 import IncubatorArena from './IncubatorArena';
 import PartsSelectorModal from './PartsSelectorModal';
 import { PARTS_DB } from '../data/partsData';
+import { applyPartsToConfig, normalizePartId } from '../utils/buildRobot';
+import {
+  DeploymentSlotId,
+  normalizeDeploymentSlots,
+  readBrowserDeploymentSlots,
+  writeDeploymentSlots,
+} from '../utils/deploymentSlots';
+import { NoegenesisMemoryEngine } from '../systems/noegenesis/NoegenesisMemoryEngine';
+import { FractalInheritanceEngine } from '../systems/noegenesis/FractalInheritanceEngine';
+import type {
+  ConsciousnessFragment,
+  FractalStabilityReport,
+  MemoryAnchor,
+  NoegenesisMemoryEvent,
+} from '../systems/noegenesis/NoegenesisTypes';
 
 interface SetupScreenProps {
   onDeploy: (units: RobotConfig[]) => void;
   dataShards: number;
   customConfigs: RobotConfig[];
+  playerInventory?: string[];
+  onBuyItem?: (itemId: string, price: number) => boolean;
   onOpenWorkshop: (base: RobotConfig) => void;
   onSaveCustomConfig: (config: RobotConfig, cost: number) => void;
   onDeleteCustomConfig: (id: string, refund: number) => void;
@@ -32,6 +49,46 @@ interface SetupScreenProps {
 
 interface RobotBuild {
   parts: { sistema: string | null; arma: string | null; movimiento: string | null };
+}
+
+const MAX_DEPLOYMENT_SLOTS = 5;
+const VIVERO_RELEASED_KEY = 'vivero_released_units';
+type ViveroPanel = 'units' | 'pool' | 'unit' | 'deploy' | null;
+
+interface NoegenesisViveroSignal {
+  event?: NoegenesisMemoryEvent;
+  reconstruction: number;
+  poolSize: number;
+  fragments: ConsciousnessFragment[];
+  latestFragment?: ConsciousnessFragment;
+  memoryAnchors: MemoryAnchor[];
+  fractalStability: FractalStabilityReport;
+}
+
+function readNoegenesisViveroSignal(): NoegenesisViveroSignal {
+  const state = NoegenesisMemoryEngine.getState();
+  const fractalStability = NoegenesisMemoryEngine.calculateFractalStability(state.memoryAnchors);
+  return {
+    event: state.recentNoegenesisEvents[0],
+    reconstruction: state.genesisReconstruction,
+    poolSize: state.consciousnessPool.length,
+    fragments: state.consciousnessPool,
+    latestFragment: state.consciousnessPool[0],
+    memoryAnchors: state.memoryAnchors,
+    fractalStability,
+  };
+}
+
+function getUnitObservation(robot: RobotConfig, identity: UnitIdentity | null): string {
+  const psychology = identity?.psychologicalState;
+  if (robot.inheritedMemory) return 'Responde a una memoria antigua estabilizada por Noegenesis.';
+  if (psychology?.dominantMood === 'TRAUMATIZED' || (psychology?.stress || 0) > 0.72) {
+    return 'Presenta ruido cognitivo y busca patrones de resguardo.';
+  }
+  if ((robot.morale ?? psychology?.confidence ?? 1) < 0.35) return 'Mantiene operacion, pero su campo emocional esta bajo.';
+  if (robot.chassisType === 'heavy') return 'Se ancla cerca del nucleo y protege la capa interior.';
+  if (robot.chassisType === 'light') return 'Orbita con cautela y corrige rutas antes de exponerse.';
+  return 'Patron estable. Noegenesis no detecta anomalia critica.';
 }
 
 export default function SetupScreen({
@@ -51,15 +108,45 @@ export default function SetupScreen({
   const gameMode = sessionConfig.gameMode;
   const [activeModalSlot, setActiveModalSlot] = useState<'SISTEMA' | 'ARMA' | 'MOVIMIENTO' | null>(null);
   const [build, setBuild] = useState<RobotBuild | null>(null);
+  const [deploymentSlots, setDeploymentSlots] = useState<DeploymentSlotId[]>(() =>
+    readBrowserDeploymentSlots(customConfigs.map(robot => robot.id), MAX_DEPLOYMENT_SLOTS),
+  );
+  const [activeDeploymentSlot, setActiveDeploymentSlot] = useState(0);
+  const [releasedViveroIds, setReleasedViveroIds] = useState<string[]>(() => {
+    try {
+      const raw = localStorage.getItem(VIVERO_RELEASED_KEY);
+      return raw ? JSON.parse(raw) : [];
+    } catch {
+      return [];
+    }
+  });
+  const [isViveroDropTarget, setIsViveroDropTarget] = useState(false);
+  const [activeViveroPanel, setActiveViveroPanel] = useState<ViveroPanel>(null);
   const [identities, setIdentities] = useState<Record<string, UnitIdentity>>({});
   const [viveroLogs, setViveroLogs] = useState<ViveroLogEntry[]>([]);
+  const [noegenesisSignal, setNoegenesisSignal] = useState<NoegenesisViveroSignal>(() =>
+    readNoegenesisViveroSignal(),
+  );
+  const [selectedAnchorFragmentId, setSelectedAnchorFragmentId] = useState<string | null>(null);
+  const [sutureFeedback, setSutureFeedback] = useState<'anchored' | 'sedated' | null>(null);
   const logEndRef = useRef<HTMLDivElement>(null);
 
-  const selectedRobot = useMemo(() => 
-    customConfigs.find(r => r.id === selectedRobotId) || null, 
+  const selectedRobot = useMemo(() =>
+    customConfigs.find(r => r.id === selectedRobotId) || null,
   [customConfigs, selectedRobotId]);
 
   const selectedIdentity = selectedRobot ? identities[selectedRobot.classId] : null;
+  const deploymentUnits = useMemo(
+    () => deploymentSlots.map(id => customConfigs.find(robot => robot.id === id) || null),
+    [customConfigs, deploymentSlots],
+  );
+  const assignedDeploymentCount = deploymentUnits.filter(Boolean).length;
+  const activeDeploymentUnit = deploymentUnits[activeDeploymentSlot];
+  const releasedViveroIdSet = useMemo(() => new Set(releasedViveroIds), [releasedViveroIds]);
+  const releasedViveroRobots = useMemo(
+    () => customConfigs.filter(robot => releasedViveroIdSet.has(robot.id)),
+    [customConfigs, releasedViveroIdSet],
+  );
 
   // --- Effects ---
   useEffect(() => {
@@ -68,12 +155,40 @@ export default function SetupScreen({
   }, []);
 
   useEffect(() => {
+    setDeploymentSlots(prev => {
+      const knownIds = new Set(customConfigs.map(robot => robot.id));
+      const next = normalizeDeploymentSlots(prev, knownIds, MAX_DEPLOYMENT_SLOTS);
+
+      if (selectedRobotId && knownIds.has(selectedRobotId) && next.every(id => id === null)) {
+        next[0] = selectedRobotId;
+      }
+
+      return next.every((id, index) => id === prev[index]) ? prev : next;
+    });
+  }, [customConfigs, selectedRobotId]);
+
+  useEffect(() => {
+    writeDeploymentSlots(deploymentSlots);
+  }, [deploymentSlots]);
+
+  useEffect(() => {
+    setReleasedViveroIds(prev => {
+      const knownIds = new Set(customConfigs.map(robot => robot.id));
+      const next = prev.filter(id => knownIds.has(id));
+      if (next.length !== prev.length) {
+        localStorage.setItem(VIVERO_RELEASED_KEY, JSON.stringify(next));
+      }
+      return next.length === prev.length ? prev : next;
+    });
+  }, [customConfigs]);
+
+  useEffect(() => {
     if (selectedRobot && !build) {
       setBuild({
         parts: {
-          sistema: selectedRobot.parts?.system || null,
-          arma: selectedRobot.parts?.weapon || null,
-          movimiento: selectedRobot.parts?.movement || null
+          sistema: normalizePartId(selectedRobot.parts?.system) || null,
+          arma: normalizePartId(selectedRobot.parts?.weapon) || null,
+          movimiento: normalizePartId(selectedRobot.parts?.movement) || null
         }
       });
     }
@@ -84,11 +199,33 @@ export default function SetupScreen({
     logEndRef.current?.scrollIntoView({ behavior: 'smooth' });
   }, [viveroLogs]);
 
+  useEffect(() => {
+    const syncNoegenesisSignal = () => setNoegenesisSignal(readNoegenesisViveroSignal());
+    syncNoegenesisSignal();
+    const interval = window.setInterval(syncNoegenesisSignal, 5000);
+    return () => window.clearInterval(interval);
+  }, [customConfigs.length]);
+
+  useEffect(() => {
+    if (
+      selectedAnchorFragmentId &&
+      !noegenesisSignal.fragments.some(fragment => fragment.id === selectedAnchorFragmentId)
+    ) {
+      setSelectedAnchorFragmentId(null);
+    }
+  }, [noegenesisSignal.fragments, selectedAnchorFragmentId]);
+
+  useEffect(() => {
+    if (!sutureFeedback) return;
+    const timeout = window.setTimeout(() => setSutureFeedback(null), 2400);
+    return () => window.clearTimeout(timeout);
+  }, [sutureFeedback]);
+
   // Narrative Simulation
   useEffect(() => {
-    const idList = Object.values(identities);
+    const idList = Object.values(identities) as UnitIdentity[];
     const state = computeViveroState(idList);
-    
+
     const interval = setInterval(() => {
       const entry = generateViveroLog(idList, state === 'alert' || state === 'corrupted');
       setViveroLogs(prev => [...prev, entry].slice(-20));
@@ -108,6 +245,68 @@ export default function SetupScreen({
     onChangeSessionConfig({ ...sessionConfig, robotId: id });
   };
 
+  const assignRobotToActiveSlot = (robotId: string) => {
+    setDeploymentSlots(prev => prev.map((id, index) => {
+      const existingSlot = prev.findIndex(slotId => slotId === robotId);
+      const firstEmptySlot = prev.findIndex(slotId => slotId === null);
+      const targetSlot = existingSlot >= 0
+        ? existingSlot
+        : prev[activeDeploymentSlot] === null
+          ? activeDeploymentSlot
+          : firstEmptySlot >= 0
+            ? firstEmptySlot
+            : activeDeploymentSlot;
+
+      if (index === targetSlot) return robotId;
+      return id === robotId ? null : id;
+    }));
+    setSelectedRobotId(robotId);
+  };
+
+  const handleSelectDeploymentSlot = (index: number) => {
+    setActiveDeploymentSlot(index);
+    const robotId = deploymentSlots[index];
+    if (robotId) setSelectedRobotId(robotId);
+  };
+
+  const clearDeploymentSlot = (index: number) => {
+    const clearedRobotId = deploymentSlots[index];
+    const nextRobotId = deploymentSlots.find((id, slotIndex) => slotIndex !== index && id);
+
+    setDeploymentSlots(prev => prev.map((id, slotIndex) => (slotIndex === index ? null : id)));
+
+    if (clearedRobotId === selectedRobotId) {
+      setSelectedRobotId(nextRobotId || null);
+    }
+  };
+
+  const releaseRobotToVivero = (robotId: string) => {
+    const robot = customConfigs.find(config => config.id === robotId);
+    if (!robot) return;
+
+    setReleasedViveroIds(prev => {
+      const next = prev.includes(robotId) ? prev : [...prev, robotId];
+      localStorage.setItem(VIVERO_RELEASED_KEY, JSON.stringify(next));
+      return next;
+    });
+    setSelectedRobotId(robotId);
+  };
+
+  const handleRosterDragStart = (event: React.DragEvent<HTMLButtonElement>, robotId: string) => {
+    event.dataTransfer.setData('application/x-autobattler-unit', robotId);
+    event.dataTransfer.setData('text/plain', robotId);
+    event.dataTransfer.effectAllowed = 'copy';
+  };
+
+  const handleViveroDrop = (event: React.DragEvent<HTMLDivElement>) => {
+    event.preventDefault();
+    const robotId =
+      event.dataTransfer.getData('application/x-autobattler-unit') ||
+      event.dataTransfer.getData('text/plain');
+    setIsViveroDropTarget(false);
+    if (robotId) releaseRobotToVivero(robotId);
+  };
+
   const handleSelectPart = (partId: string) => {
     if (!build || !activeModalSlot) return;
     const keyMap = { 'SISTEMA': 'sistema', 'ARMA': 'arma', 'MOVIMIENTO': 'movimiento' } as const;
@@ -122,22 +321,25 @@ export default function SetupScreen({
     const p = config.parts;
     const allParts = [...SHOP_CATALOG.protections, ...SHOP_CATALOG.weapons, ...SHOP_CATALOG.movements];
     let sum = 0;
-    if (p?.system) sum += allParts.find(x => x.id === p.system)?.cost || 0;
-    if (p?.weapon) sum += allParts.find(x => x.id === p.weapon)?.cost || 0;
-    if (p?.movement) sum += allParts.find(x => x.id === p.movement)?.cost || 0;
+    if (p?.system) sum += allParts.find(x => x.id === normalizePartId(p.system))?.cost || 0;
+    if (p?.weapon) sum += allParts.find(x => x.id === normalizePartId(p.weapon))?.cost || 0;
+    if (p?.movement) sum += allParts.find(x => x.id === normalizePartId(p.movement))?.cost || 0;
     return 100 + sum;
   };
 
   const handleSave = () => {
     if (!selectedRobot || !build) return;
-    const updated: RobotConfig = {
+    // Primero actualizar las piezas en el config
+    const withParts: RobotConfig = {
       ...selectedRobot,
       parts: {
-        system: build.parts.sistema || undefined,
-        weapon: build.parts.arma || undefined,
-        movement: build.parts.movimiento || undefined
-      }
+        system:   build.parts.sistema   || undefined,
+        weapon:   build.parts.arma      || undefined,
+        movement: build.parts.movimiento || undefined,
+      },
     };
+    // Luego aplicar stats y habilidades derivados de las piezas
+    const updated = applyPartsToConfig(withParts);
     onUpdateCustomConfig(updated);
     setBuild(null); // Force re-sync
   };
@@ -145,7 +347,7 @@ export default function SetupScreen({
   const handleClone = () => {
     if (!selectedRobot) return;
     const cost = Math.floor(getRobotValue(selectedRobot) * 0.8);
-    if (dataShards < cost) return alert("Fragmentos insuficientes para clonación.");
+    if (dataShards < cost) return alert("Fragmentos insuficientes para clonaciÃ³n.");
 
     const newRobot: RobotConfig = {
       ...selectedRobot,
@@ -154,333 +356,863 @@ export default function SetupScreen({
       configVersion: (selectedRobot.configVersion || 1) + 1
     };
     onSaveCustomConfig(newRobot, cost);
+
+    const firstEmptySlot = deploymentSlots.findIndex(id => id === null);
+    const targetSlot = firstEmptySlot >= 0 ? firstEmptySlot : activeDeploymentSlot;
+    setDeploymentSlots(prev => prev.map((id, index) => (index === targetSlot ? newRobot.id : id)));
+    setActiveDeploymentSlot(targetSlot);
+    setSelectedRobotId(newRobot.id);
+  };
+
+  const handleCreateEntity = () => {
+    const base = ROBOT_CONFIGS[customConfigs.length % ROBOT_CONFIGS.length] || ROBOT_CONFIGS[0];
+    const serial = `${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+    const draft: RobotConfig = {
+      ...base,
+      id: `custom_${base.id}_${serial}`,
+      classId: `custom_${base.classId}_${serial}`,
+      name: `${base.name} ${customConfigs.length + 1}`,
+      configVersion: 0,
+      history: [],
+    };
+
+    onOpenWorkshop(FractalInheritanceEngine.applyPassiveInheritance(draft));
   };
 
   const handleDesguazar = () => {
     if (!selectedRobot) return;
-    const confirm = window.confirm(`¿Iniciar protocolo de desguace para ${selectedRobot.name}?`);
+    const confirm = window.confirm(`Â¿Iniciar protocolo de desguace para ${selectedRobot.name}?`);
     if (!confirm) return;
 
     const refund = Math.floor(getRobotValue(selectedRobot) * 0.7);
     onDeleteCustomConfig(selectedRobot.id, refund);
-    setSelectedRobotId(null);
+    onChangeSessionConfig({ ...sessionConfig, robotId: null });
   };
 
   const handleDeploy = () => {
-    if (!selectedRobot) return;
-    onDeploy([selectedRobot]);
+    const deployedUnits = deploymentSlots
+      .map(id => customConfigs.find(robot => robot.id === id))
+      .filter((robot): robot is RobotConfig => Boolean(robot))
+      .map(robot => {
+        const withPendingParts: RobotConfig = robot.id === selectedRobot?.id && build
+          ? {
+              ...robot,
+              parts: {
+                system: build.parts.sistema || robot.parts?.system,
+                weapon: build.parts.arma || robot.parts?.weapon,
+                movement: build.parts.movimiento || robot.parts?.movement,
+              },
+            }
+          : robot;
+
+        return applyPartsToConfig(withPendingParts);
+      });
+
+    if (deployedUnits.length === 0) {
+      alert('Asigna al menos una unidad a los slots de despliegue.');
+      return;
+    }
+
+    onDeploy(deployedUnits);
+  };
+
+  const handleAnchorSelectedFragment = () => {
+    if (!selectedRobot || !anchorCandidate) return;
+
+    const targetRobot: RobotConfig = { ...selectedRobot };
+    const identity = NoegenesisMemoryEngine.ensureUnitIdentity(targetRobot);
+
+    if (
+      targetRobot.soulId !== selectedRobot.soulId ||
+      targetRobot.lineageId !== selectedRobot.lineageId ||
+      targetRobot.bodyId !== selectedRobot.bodyId
+    ) {
+      onUpdateCustomConfig(targetRobot);
+    }
+
+    NoegenesisMemoryEngine.anchorFragmentToUnit({
+      fragmentId: anchorCandidate.id,
+      targetSoulId: identity.soulId,
+      targetLineageId: identity.lineageId,
+      targetBodyId: identity.bodyId,
+    });
+    setSutureFeedback('anchored');
+    setSelectedAnchorFragmentId(null);
+    setActiveViveroPanel('unit');
+    setNoegenesisSignal(readNoegenesisViveroSignal());
+  };
+
+  const handleSedateMemoryAnchors = () => {
+    const result = NoegenesisMemoryEngine.sedateUnstableAnchors({
+      targetStability: 40,
+    });
+
+    setNoegenesisSignal(readNoegenesisViveroSignal());
+    setSelectedAnchorFragmentId(null);
+    setActiveViveroPanel('pool');
+    if (result.sedated) {
+      setSutureFeedback('sedated');
+    }
   };
 
   // --- Helpers ---
-  const viveroState = computeViveroState(Object.values(identities));
-  const stateConfig = VIVERO_STATE_CONFIG[viveroState];
-
   const evoColors = ['text-gray-500', 'text-blue-400', 'text-emerald-400', 'text-amber-400', 'text-orange-400', 'text-red-400'];
+  const latestNoegenesisFragment = noegenesisSignal.latestFragment;
+  const noegenesisHeadline = noegenesisSignal.event?.genesisDelta
+    ? noegenesisSignal.event.genesisDelta >= 0.15 ? 'Eco G detectado' : 'Memoria preservada'
+    : latestNoegenesisFragment ? 'Memoria preservada' : 'Pool en silencio';
+  const latestNoegenesisMemory =
+    latestNoegenesisFragment?.genesisInterference ||
+    latestNoegenesisFragment?.tacticalTrait ||
+    latestNoegenesisFragment?.memoryText ||
+    'No hay fragmentos recientes.';
+  const noegenesisPanelItems = [
+    noegenesisSignal.event
+      ? {
+          key: `event-${noegenesisSignal.event.id}`,
+          title: noegenesisSignal.event.genesisInterference ? 'Interferencia reciente' : 'Evento reciente',
+          body: noegenesisSignal.event.detail || noegenesisSignal.event.message,
+        }
+      : null,
+    latestNoegenesisFragment
+      ? {
+          key: `fragment-${latestNoegenesisFragment.id}`,
+          title: latestNoegenesisFragment.genesisInterference ? 'Eco en el Pool' : 'Fragmento fuente',
+          body: [
+            latestNoegenesisFragment.memoryText || latestNoegenesisFragment.tacticalTrait || 'Memoria no asignada',
+            latestNoegenesisFragment.genesisInterference
+              ? `Interferencia: "${latestNoegenesisFragment.genesisInterference}"`
+              : null,
+          ].filter(Boolean).join('\n'),
+        }
+      : null,
+  ].filter((item): item is { key: string; title: string; body: string } => Boolean(item));
+  const selectedObservation = selectedRobot ? getUnitObservation(selectedRobot, selectedIdentity) : '';
+  const selectedSoulId = selectedRobot?.soulId || 'S-pendiente';
+  const selectedLineageId = selectedRobot?.lineageId || 'L-pendiente';
+  const selectedBodyId = selectedRobot?.bodyId || 'CHS-pendiente';
+  const selectedMemoryAnchors = selectedRobot?.soulId
+    ? noegenesisSignal.memoryAnchors.filter(anchor => anchor.targetSoulId === selectedRobot.soulId)
+    : [];
+  const selectedActiveAnchors = selectedMemoryAnchors.filter(anchor => anchor.status === 'active');
+  const isEligibleAnchorFragment = (fragment: ConsciousnessFragment, targetSoulId?: string) => {
+    if (!targetSoulId) return true;
+    return !noegenesisSignal.memoryAnchors.some(anchor =>
+      anchor.fragmentId === fragment.id &&
+      anchor.targetSoulId === targetSoulId &&
+      anchor.status !== 'severed',
+    );
+  };
+  const selectedAnchorFragment = selectedAnchorFragmentId
+    ? noegenesisSignal.fragments.find(fragment => fragment.id === selectedAnchorFragmentId) ?? null
+    : null;
+  const latestAnchorCandidate = selectedRobot
+    ? noegenesisSignal.fragments.find(fragment => isEligibleAnchorFragment(fragment, selectedRobot.soulId)) ?? null
+    : null;
+  const anchorCandidate = selectedRobot && selectedAnchorFragment && isEligibleAnchorFragment(selectedAnchorFragment, selectedRobot.soulId)
+    ? selectedAnchorFragment
+    : latestAnchorCandidate;
+  const isSuturePrepared = Boolean(
+    selectedAnchorFragment &&
+    anchorCandidate?.id === selectedAnchorFragment.id &&
+    selectedRobot,
+  );
+  const anchorPreview = selectedRobot && anchorCandidate
+    ? NoegenesisMemoryEngine.previewAnchorStability({
+        fragment: anchorCandidate,
+        targetSoulId: selectedRobot.soulId || selectedSoulId,
+        targetLineageId: selectedRobot.lineageId,
+        targetBodyId: selectedRobot.bodyId,
+        anchors: noegenesisSignal.memoryAnchors,
+      })
+    : null;
+  const anchorPreviewCost = anchorPreview?.totalCost ?? 0;
+  const anchorCandidateLabel =
+    selectedAnchorFragment && anchorCandidate?.id === selectedAnchorFragment.id ? 'Fragmento preparado' : 'Fragmento sugerido';
+  const anchorCandidateText =
+    anchorCandidate?.genesisInterference ||
+    anchorCandidate?.tacticalTrait ||
+    anchorCandidate?.memoryText ||
+    'Memoria no asignada';
+  const visiblePoolFragments = noegenesisSignal.fragments.slice(0, 8);
+  const fractalStability = noegenesisSignal.fractalStability;
+  const stabilityTone = fractalStability.fractureWarning
+    ? 'border-red-500/40 bg-red-500/10 text-red-200'
+    : fractalStability.fractalStability < 40
+      ? 'border-amber-500/35 bg-amber-500/10 text-amber-200'
+      : 'border-emerald-500/25 bg-emerald-500/10 text-emerald-200';
+  const showDevReloadSignal = Boolean(
+    (import.meta as ImportMeta & { env?: { DEV?: boolean } }).env?.DEV,
+  );
+  const activePanelTitle =
+    activeViveroPanel === 'units' ? 'Unidades del Vivero' :
+    activeViveroPanel === 'pool' ? 'Pool de Conciencias' :
+    activeViveroPanel === 'unit' ? 'Unidad Seleccionada' :
+    activeViveroPanel === 'deploy' ? 'Despliegue' :
+    'Nucleo';
+  const activePanelSubtitle =
+    activeViveroPanel === 'units' ? `${customConfigs.length} sujetos registrados / ${releasedViveroRobots.length} liberados` :
+    activeViveroPanel === 'pool' ? `${noegenesisSignal.poolSize} fragmentos preservados` :
+    activeViveroPanel === 'unit' ? selectedRobot ? `${selectedRobot.name} / ${selectedSoulId}` : 'Sin unidad seleccionada' :
+    activeViveroPanel === 'deploy' ? `${assignedDeploymentCount} / ${MAX_DEPLOYMENT_SLOTS} slots preparados` :
+    'Observacion directa de Noegenesis';
+  const viveroTabs = [
+    { id: 'units' as const, label: 'Unidades', icon: Cpu, count: customConfigs.length },
+    { id: 'pool' as const, label: 'Pool', icon: Database, count: noegenesisSignal.poolSize },
+    { id: 'unit' as const, label: 'Unidad', icon: Microscope, count: selectedRobot ? 1 : 0 },
+    { id: 'deploy' as const, label: 'Despliegue', icon: Play, count: assignedDeploymentCount },
+  ];
 
   return (
-    <div className="flex flex-col lg:flex-row gap-6 h-full max-h-[calc(100vh-120px)] overflow-hidden">
-      
-      {/* --- Sidebar: Roster --- */}
-      <aside className="w-full lg:w-80 flex flex-col gap-4 bg-gray-900/50 rounded-3xl border border-gray-800 p-4 overflow-hidden">
-        <div className="flex items-center justify-between px-2 mb-2">
-          <h2 className="text-xs font-black text-gray-500 uppercase tracking-widest flex items-center gap-2">
-            <Layers size={14} /> Ecosistema Activo
-          </h2>
-          <span className="text-[10px] font-mono text-blue-500 bg-blue-500/10 px-2 py-0.5 rounded-full border border-blue-500/20">
-            {customConfigs.length} ENTIDADES
-          </span>
-        </div>
+    <div
+      data-vivero-screen="true"
+      className="relative h-[100dvh] w-full overflow-hidden bg-cyber-black text-slate-200 font-sans selection:bg-cyan-500/30"
+    >
+      <div className="scanline-overlay" />
+      <div className="scanline-moving" />
 
-        <div className="flex-1 overflow-y-auto space-y-2 pr-1 custom-scrollbar">
-          {customConfigs.map(robot => {
-            const ident = identities[robot.classId];
-            const isSelected = robot.id === selectedRobotId;
-            const winRate = ident ? UnitIdentityManager.getWinRate(ident) : 0;
-            
-            return (
-              <button
-                key={robot.id}
-                onClick={() => setSelectedRobotId(robot.id)}
-                className={`w-full group relative p-3 rounded-2xl border transition-all text-left overflow-hidden ${
-                  isSelected 
-                    ? 'bg-blue-600/10 border-blue-500 shadow-[0_0_15px_rgba(59,130,246,0.1)]' 
-                    : 'bg-gray-800/40 border-gray-800 hover:border-gray-600'
-                }`}
-              >
-                {/* Visual state indicator */}
-                <div className={`absolute top-0 left-0 w-1 h-full ${isSelected ? 'bg-blue-500' : 'bg-transparent'}`} />
-                
-                <div className="flex items-center gap-3">
-                  <div 
-                    className="w-10 h-10 rounded-xl flex items-center justify-center text-white text-lg font-bold shadow-lg flex-shrink-0"
-                    style={{ backgroundColor: robot.color }}
-                  >
-                    {robot.name[0]}
-                  </div>
-                  <div className="flex-1 min-w-0">
-                    <div className="text-sm font-bold text-white truncate group-hover:text-blue-400 transition-colors">
-                      {robot.name}
-                    </div>
-                    <div className="flex items-center gap-2 mt-1">
-                      <div className="flex gap-0.5">
-                        {Array.from({length: 5}).map((_, i) => (
-                          <div 
-                            key={i} 
-                            className={`w-2.5 h-1 rounded-full ${i < (robot.configVersion || 1) ? evoColors[robot.configVersion || 1] || 'bg-blue-400' : 'bg-gray-800'}`} 
-                          />
-                        ))}
-                      </div>
-                      <span className="text-[8px] font-mono text-gray-500 uppercase tracking-tighter">
-                        WR: {(winRate * 100).toFixed(0)}%
-                      </span>
-                    </div>
-                  </div>
-                </div>
-              </button>
-            );
-          })}
+      <div
+        data-vivero-dropzone="true"
+        onDragEnter={(event) => {
+          event.preventDefault();
+          setIsViveroDropTarget(true);
+        }}
+        onDragOver={(event) => {
+          event.preventDefault();
+          event.dataTransfer.dropEffect = 'copy';
+          setIsViveroDropTarget(true);
+        }}
+        onDragLeave={(event) => {
+          if (event.currentTarget === event.target) setIsViveroDropTarget(false);
+        }}
+        onDrop={handleViveroDrop}
+        className={`absolute inset-0 transition-all ${
+          isViveroDropTarget ? 'shadow-[inset_0_0_80px_rgba(16,185,129,0.28)]' : ''
+        } ${isSuturePrepared ? 'vivero-suture-field' : ''} ${sutureFeedback ? 'vivero-suture-confirmed' : ''}`}
+      >
+        <IncubatorArena
+          robots={releasedViveroRobots}
+          identities={identities}
+          logs={viveroLogs}
+          noegenesisEvent={noegenesisSignal.event}
+          genesisReconstruction={noegenesisSignal.reconstruction}
+        />
+        <div className="pointer-events-none absolute inset-0 bg-[radial-gradient(circle_at_center,transparent_0%,rgba(2,6,23,0.10)_54%,rgba(2,6,23,0.72)_100%)]" />
+      </div>
 
-          <button
-            onClick={() => onOpenWorkshop(SHOP_CATALOG.protections[0] as any)} // Simplified new unit
-            className="w-full p-4 rounded-2xl border-2 border-dashed border-gray-800 hover:border-emerald-500/50 hover:bg-emerald-500/5 text-gray-600 hover:text-emerald-400 transition-all flex items-center justify-center gap-2 font-bold uppercase text-xs"
+      <AnimatePresence>
+        {(isSuturePrepared || sutureFeedback) && (
+          <motion.div
+            initial={{ opacity: 0, y: -8, scale: 0.98 }}
+            animate={{ opacity: 1, y: 0, scale: 1 }}
+            exit={{ opacity: 0, y: -8, scale: 0.98 }}
+            className="pointer-events-none absolute left-1/2 top-24 z-20 w-[min(520px,calc(100vw-2rem))] -translate-x-1/2 border border-fuchsia-400/25 bg-black/55 px-4 py-3 text-center shadow-[0_0_35px_rgba(217,70,239,0.18)] backdrop-blur-xl"
           >
-            <Plus size={16} /> Sintetizar Nueva Entidad
-          </button>
-        </div>
-      </aside>
-
-      {/* --- Main: Incubator & Config --- */}
-      <main className="flex-1 flex flex-col gap-6 overflow-hidden">
-        
-        {/* Incubator Viewport */}
-        <section className="relative h-2/5 min-h-[280px] bg-gray-950 rounded-[40px] border border-gray-800 overflow-hidden shadow-2xl group">
-          <IncubatorArena 
-            robots={customConfigs} 
-            identities={identities} 
-            logs={viveroLogs} 
-          />
-          
-          {/* Overlay: UI Diegetica */}
-          <div className="absolute inset-0 pointer-events-none p-6 flex flex-col justify-between">
-            <div className="flex justify-between items-start">
-              <div className="bg-gray-900/80 backdrop-blur-md px-4 py-2 rounded-2xl border border-white/5">
-                <div className="flex items-center gap-2 text-[10px] font-black text-gray-400 uppercase tracking-widest">
-                  <Activity size={12} className="text-blue-500 animate-pulse" /> Estado del Vivero
-                </div>
-                <div className={`text-lg font-black font-mono tracking-tighter ${stateConfig.color}`}>
-                  {stateConfig.label}
-                </div>
-              </div>
-              
-              <div className="bg-gray-900/80 backdrop-blur-md px-4 py-2 rounded-2xl border border-white/5 text-right">
-                <div className="text-[10px] font-black text-gray-400 uppercase tracking-widest">Resonancia Bio-Digital</div>
-                <div className="text-lg font-black font-mono text-white">{(Math.random() * 100).toFixed(2)} MHz</div>
-              </div>
+            <div className="text-[9px] font-black uppercase tracking-[0.26em] text-fuchsia-300">
+              {sutureFeedback === 'sedated'
+                ? 'Anclajes sedados'
+                : sutureFeedback === 'anchored'
+                  ? 'Sutura estabilizada'
+                  : 'Memoria en pinza'}
             </div>
+            <div className="mt-1 truncate text-[11px] font-mono text-fuchsia-50">
+              {sutureFeedback === 'sedated'
+                ? 'Genesis durmio vinculos activos. La matriz recupera aire.'
+                : sutureFeedback === 'anchored'
+                  ? 'El tejido acepto el anclaje. La matriz vuelve a respirar.'
+                  : anchorCandidateText}
+            </div>
+          </motion.div>
+        )}
+      </AnimatePresence>
 
-            {/* Terminal de Logs */}
-            <div className="w-64 bg-gray-950/60 backdrop-blur-sm border border-white/5 rounded-2xl p-3 h-24 overflow-hidden relative">
-              <div className="absolute top-0 left-0 right-0 h-4 bg-gradient-to-b from-gray-950/80 to-transparent z-10" />
-              <div className="space-y-1">
-                {viveroLogs.map((log, i) => (
-                  <div key={i} className="text-[9px] font-mono leading-tight flex gap-2">
-                    <span className="text-gray-600">[{log.time}]</span>
-                    <span className={
-                      log.type === 'behavior' ? 'text-blue-400' :
-                      log.type === 'psychology' ? 'text-purple-400' :
-                      log.type === 'environmental' ? 'text-amber-400' : 'text-gray-400'
-                    }>
-                      {log.message}
-                    </span>
-                  </div>
-                ))}
-                <div ref={logEndRef} />
+      <header className="pointer-events-none absolute left-3 right-3 top-3 z-20 flex items-start justify-between gap-3 sm:left-5 sm:right-5 sm:top-5">
+        <div className="pointer-events-auto max-w-[72vw] border border-cyan-500/20 bg-black/45 px-3 py-2 backdrop-blur-md sm:px-4">
+          <div className="flex items-center gap-2">
+            <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-sm border border-cyan-400/40 bg-cyan-500 text-black">
+              <Dna size={17} />
+            </div>
+            <div className="min-w-0">
+              <h1 className="truncate text-sm font-black uppercase tracking-tight text-white sm:text-lg">
+                Arquitecto de Nucleos
+              </h1>
+              <div className="truncate text-[9px] font-mono uppercase tracking-[0.18em] text-cyan-300/65">
+                Noegenesis / Vivero activo
               </div>
+              {showDevReloadSignal && (
+                <div className="mt-1 w-fit border border-emerald-400/30 bg-emerald-500/10 px-2 py-0.5 text-[8px] font-mono uppercase tracking-[0.18em] text-emerald-300">
+                  Recarga activa
+                </div>
+              )}
             </div>
           </div>
-        </section>
+        </div>
 
-        {/* Configuration Panel */}
-        <section className="flex-1 bg-gray-900/50 rounded-3xl border border-gray-800 p-6 flex flex-col gap-6 overflow-hidden relative">
-          <AnimatePresence mode="wait">
-            {!selectedRobot ? (
-              <motion.div 
-                initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }}
-                className="flex-1 flex flex-col items-center justify-center text-center p-8"
-              >
-                <Dna size={64} className="text-gray-800 mb-4 animate-pulse" />
-                <h3 className="text-xl font-bold text-gray-400">Ninguna entidad seleccionada</h3>
-                <p className="text-sm text-gray-600 max-w-xs mt-2">
-                  Selecciona un organismo del roster lateral para iniciar el proceso de recalibración o despliegue técnico.
-                </p>
-              </motion.div>
-            ) : (
-              <motion.div 
-                key={selectedRobot.id}
-                initial={{ opacity: 0, y: 20 }} animate={{ opacity: 1, y: 0 }} exit={{ opacity: 0, y: -20 }}
-                className="flex-1 flex flex-col gap-6 overflow-hidden"
-              >
-                {/* Header: Identity */}
-                <div className="flex items-center justify-between">
-                  <div className="flex items-center gap-4">
-                    <div 
-                      className="w-14 h-14 rounded-2xl flex items-center justify-center text-white text-3xl font-black shadow-2xl"
-                      style={{ backgroundColor: selectedRobot.color }}
-                    >
-                      {selectedRobot.name[0]}
-                    </div>
-                    <div>
-                      <h2 className="text-2xl font-black text-white tracking-tighter uppercase">{selectedRobot.name}</h2>
-                      <div className="flex items-center gap-3 mt-1">
-                        <span className="text-xs font-mono text-emerald-400 bg-emerald-500/10 px-2 py-0.5 rounded border border-emerald-500/20">
-                          ID: {selectedRobot.id.slice(0, 8)}
-                        </span>
-                        <span className="text-xs font-bold text-gray-500">
-                          GENERACIÓN {selectedRobot.configVersion || 1}
-                        </span>
-                      </div>
-                    </div>
+        <div className="pointer-events-auto flex flex-col items-end gap-2 sm:flex-row sm:items-center">
+          <button
+            onClick={onViewHistory}
+            className="hidden h-10 items-center gap-2 border border-white/10 bg-black/45 px-3 text-[10px] font-black uppercase tracking-widest text-slate-300 backdrop-blur-md transition hover:border-cyan-400/50 hover:text-cyan-300 sm:flex"
+            title="Ver cronicas"
+          >
+            <Terminal size={14} /> Cronicas
+          </button>
+          <div className={`border px-3 py-2 text-right backdrop-blur-md ${stabilityTone}`}>
+            <div className="text-[8px] font-mono uppercase tracking-[0.18em] opacity-70">
+              Estabilidad
+            </div>
+            <div className="flex items-center gap-2 text-sm font-black sm:text-lg">
+              {fractalStability.fractureWarning ? <AlertTriangle size={15} /> : <ShieldCheck size={15} />}
+              {fractalStability.fractalStability.toFixed(0)}%
+            </div>
+          </div>
+          <div className="border border-amber-500/20 bg-black/55 px-3 py-2 text-right backdrop-blur-md">
+            <div className="text-[8px] font-mono uppercase tracking-[0.18em] text-amber-400/70">
+              Datos
+            </div>
+            <div className="flex items-center gap-2 text-sm font-black text-amber-400 sm:text-lg">
+              <Database size={15} /> {dataShards.toLocaleString()}
+            </div>
+          </div>
+        </div>
+      </header>
+
+      <div className="pointer-events-none absolute bottom-24 left-3 right-3 z-10 flex flex-col gap-2 sm:bottom-6 sm:left-5 sm:right-auto sm:max-w-[360px] xl:left-auto xl:right-5 xl:max-w-[320px]">
+        <div className="w-fit border border-cyan-500/20 bg-black/45 px-3 py-2 backdrop-blur-md">
+          <div className="text-[9px] font-mono uppercase tracking-[0.18em] text-slate-500">
+            Estado del Vivero
+          </div>
+          <div className="mt-1 flex items-center gap-2 text-[11px] font-black uppercase text-emerald-300">
+            <Activity size={12} /> {releasedViveroRobots.length > 0 ? 'Operacional' : 'En espera'}
+          </div>
+        </div>
+        <div className="hidden border border-fuchsia-500/20 bg-black/45 px-3 py-2 backdrop-blur-md sm:block">
+          <div className="text-[9px] font-mono uppercase tracking-[0.18em] text-fuchsia-300/70">
+            Noegenesis / Pool {noegenesisSignal.poolSize}
+          </div>
+          <div className="mt-1 truncate text-xs font-black uppercase text-fuchsia-100">
+            {noegenesisHeadline}
+          </div>
+        </div>
+      </div>
+
+      {(isViveroDropTarget || releasedViveroRobots.length === 0) && (
+        <div className="pointer-events-none absolute inset-0 z-10 flex items-center justify-center px-6">
+          <div className={`border px-5 py-4 text-center backdrop-blur-md ${
+            isViveroDropTarget
+              ? 'border-emerald-400 bg-emerald-500/15 text-emerald-200'
+              : 'border-cyan-500/30 bg-black/55 text-cyan-300'
+          }`}>
+            <div className="text-[10px] font-black uppercase tracking-[0.24em]">
+              {isViveroDropTarget ? 'Liberacion autorizada' : 'Vivero en espera'}
+            </div>
+            <div className="mt-1 text-[9px] font-mono uppercase text-slate-400">
+              {isViveroDropTarget ? 'Suelta el nucleo sobre el habitat' : 'Abre Unidades y libera un sujeto'}
+            </div>
+          </div>
+        </div>
+      )}
+
+      <nav className="absolute bottom-3 left-3 right-3 z-30 grid grid-cols-4 gap-2 rounded-sm border border-cyan-500/15 bg-black/70 p-2 backdrop-blur-xl xl:bottom-auto xl:left-5 xl:right-auto xl:top-1/2 xl:w-20 xl:-translate-y-1/2 xl:grid-cols-1">
+        {viveroTabs.map(({ id, label, icon: Icon, count }) => {
+          const isActive = activeViveroPanel === id;
+          return (
+            <button
+              key={id}
+              onClick={() => setActiveViveroPanel(isActive ? null : id)}
+              className={`group flex min-h-14 flex-col items-center justify-center gap-1 border px-1 py-2 text-[9px] font-black uppercase tracking-tight transition ${
+                isActive
+                  ? 'border-cyan-400 bg-cyan-500/20 text-cyan-100 shadow-[0_0_18px_rgba(34,211,238,0.22)]'
+                  : 'border-white/10 bg-slate-950/70 text-slate-400 hover:border-cyan-500/50 hover:text-cyan-300'
+              }`}
+            >
+              <Icon size={17} />
+              <span className="truncate">{label}</span>
+              {count > 0 && <span className="font-mono text-[8px] text-slate-500">{count}</span>}
+            </button>
+          );
+        })}
+      </nav>
+
+      <AnimatePresence>
+        {activeViveroPanel && (
+          <motion.aside
+            key={activeViveroPanel}
+            initial={{ opacity: 0, y: 42 }}
+            animate={{ opacity: 1, y: 0 }}
+            exit={{ opacity: 0, y: 42 }}
+            transition={{ duration: 0.22, ease: 'easeOut' }}
+            className="absolute bottom-28 left-3 right-3 z-40 min-h-[38dvh] max-h-[58dvh] overflow-hidden border border-cyan-500/20 bg-slate-950/82 shadow-[0_-18px_70px_rgba(0,0,0,0.55)] backdrop-blur-2xl sm:bottom-28 xl:bottom-6 xl:left-28 xl:right-auto xl:top-24 xl:min-h-0 xl:max-h-none xl:w-[390px]"
+          >
+            <div className="flex h-full max-h-[58dvh] flex-col xl:max-h-[calc(100dvh-7.5rem)]">
+              <button
+                onClick={() => setActiveViveroPanel(null)}
+                className="mx-auto mt-2 h-1.5 w-16 rounded-full bg-cyan-400/35 xl:hidden"
+                aria-label="Cerrar panel"
+              />
+              <div className="flex items-start justify-between gap-3 border-b border-white/10 px-4 py-3">
+                <div className="min-w-0">
+                  <div className="text-[10px] font-black uppercase tracking-[0.2em] text-cyan-300">
+                    {activePanelTitle}
                   </div>
-
-                  <div className="flex gap-2">
-                    <button 
-                      onClick={handleClone}
-                      className="p-3 bg-gray-800 hover:bg-gray-700 text-gray-300 rounded-2xl border border-gray-700 transition-all flex items-center gap-2 text-xs font-bold uppercase"
-                      title="Clonar Entidad"
-                    >
-                      <Copy size={16} /> <span className="hidden sm:inline">Clonar</span>
-                    </button>
-                    <button 
-                      onClick={handleDesguazar}
-                      className="p-3 bg-gray-800 hover:bg-red-900/20 text-gray-500 hover:text-red-400 rounded-2xl border border-gray-700 hover:border-red-500/30 transition-all flex items-center gap-2 text-xs font-bold uppercase"
-                      title="Desguazar Entidad"
-                    >
-                      <Trash2 size={16} /> <span className="hidden sm:inline">Desarmar</span>
-                    </button>
+                  <div className="mt-1 truncate text-[10px] font-mono uppercase text-slate-500">
+                    {activePanelSubtitle}
                   </div>
                 </div>
+                <button
+                  onClick={() => setActiveViveroPanel(null)}
+                  className="flex h-9 w-9 shrink-0 items-center justify-center border border-white/10 bg-black/40 text-slate-400 transition hover:border-red-500/40 hover:text-red-300"
+                  aria-label="Cerrar panel"
+                >
+                  <X size={16} />
+                </button>
+              </div>
 
-                {/* Grid: Parts & Stats */}
-                <div className="flex-1 grid grid-cols-1 md:grid-cols-2 gap-6 overflow-hidden">
-                  
-                  {/* Left: Components Selection */}
-                  <div className="space-y-4 overflow-y-auto pr-2 custom-scrollbar">
-                    <h3 className="text-[10px] font-black text-gray-500 uppercase tracking-widest flex items-center gap-2 mb-2">
-                      <Cpu size={14} /> Módulos Biosintéticos
-                    </h3>
-                    
-                    {(['SISTEMA', 'ARMA', 'MOVIMIENTO'] as const).map(slot => {
-                      const keyMap = { SISTEMA: 'sistema', ARMA: 'arma', MOVIMIENTO: 'movimiento' } as const;
-                      const partId = build?.parts[keyMap[slot]];
-                      const part = partId ? PARTS_DB[partId] : null;
-                      
-                      return (
-                        <button
-                          key={slot}
-                          onClick={() => setActiveModalSlot(slot)}
-                          className="w-full group p-4 rounded-2xl bg-gray-950 border border-gray-800 hover:border-blue-500/50 transition-all flex items-center justify-between"
-                        >
-                          <div className="flex items-center gap-4">
-                            <div className="w-12 h-12 bg-gray-900 rounded-xl flex items-center justify-center text-gray-500 group-hover:text-blue-400 border border-gray-800 group-hover:border-blue-500/30 transition-all">
-                              {slot === 'SISTEMA' ? <Cpu size={24} /> : slot === 'ARMA' ? <Crosshair size={24} /> : <Zap size={24} />}
-                            </div>
-                            <div className="text-left">
-                              <div className="text-[10px] text-gray-600 font-bold uppercase">{slot}</div>
-                              <div className="text-sm font-bold text-white uppercase">{part?.name || 'VACIÓ'}</div>
-                            </div>
-                          </div>
-                          <div className="text-[10px] font-mono text-blue-500 uppercase font-black opacity-0 group-hover:opacity-100 transition-opacity">
-                            MODIFICAR
-                          </div>
-                        </button>
-                      );
-                    })}
+              <div className="flex-1 overflow-y-auto p-4 custom-scrollbar">
+                {activeViveroPanel === 'units' && (
+                  <div className="flex min-h-full flex-col gap-3">
+                    <div className="space-y-2">
+                      {customConfigs.map(robot => {
+                        const ident = identities[robot.classId];
+                        const isSelected = robot.id === selectedRobotId;
+                        const assignedSlotIndex = deploymentSlots.findIndex(id => id === robot.id);
+                        const isReleasedInVivero = releasedViveroIdSet.has(robot.id);
+                        const winRate = ident ? UnitIdentityManager.getWinRate(ident) : 0;
 
+                        return (
+                          <button
+                            key={robot.id}
+                            data-robot-id={robot.id}
+                            draggable
+                            onDragStart={(event) => handleRosterDragStart(event, robot.id)}
+                            onDragEnd={() => setIsViveroDropTarget(false)}
+                            onClick={() => {
+                              assignRobotToActiveSlot(robot.id);
+                              setBuild({
+                                parts: {
+                                  sistema: normalizePartId(robot.parts?.system) || '',
+                                  arma: normalizePartId(robot.parts?.weapon) || '',
+                                  movimiento: normalizePartId(robot.parts?.movement) || ''
+                                }
+                              });
+                            }}
+                            className={`w-full border p-3 text-left transition ${
+                              isSelected
+                                ? 'border-cyan-400 bg-cyan-500/15 text-white'
+                                : 'border-white/10 bg-black/40 text-slate-300 hover:border-cyan-500/50'
+                            }`}
+                          >
+                            <div className="flex items-center gap-3">
+                              <div className={`flex h-10 w-10 shrink-0 items-center justify-center border ${
+                                isSelected ? 'border-cyan-300 bg-cyan-500/20 text-cyan-200' : 'border-slate-700 bg-slate-900 text-slate-500'
+                              }`}>
+                                {robot.id.includes('clone') ? <Copy size={17} /> : <Cpu size={17} />}
+                              </div>
+                              <div className="min-w-0 flex-1">
+                                <div className="truncate text-xs font-black uppercase">{robot.name}</div>
+                                <div className="mt-1 flex flex-wrap items-center gap-2 text-[9px] font-mono uppercase text-slate-500">
+                                  <span>WR {(winRate * 100).toFixed(0)}%</span>
+                                  {assignedSlotIndex >= 0 && <span className="text-cyan-300">S{assignedSlotIndex + 1}</span>}
+                                  {isReleasedInVivero && <span className="text-emerald-300">Vivero</span>}
+                                  {robot.inheritedMemory && <span className="text-fuchsia-300">Memoria</span>}
+                                </div>
+                              </div>
+                              <button
+                                onClick={(event) => {
+                                  event.stopPropagation();
+                                  releaseRobotToVivero(robot.id);
+                                }}
+                                className="shrink-0 border border-emerald-500/30 px-2 py-1 text-[9px] font-black uppercase text-emerald-300"
+                              >
+                                Liberar
+                              </button>
+                            </div>
+                          </button>
+                        );
+                      })}
+                    </div>
                     <button
-                      onClick={handleSave}
-                      disabled={!build}
-                      className={`w-full py-4 rounded-2xl font-black text-sm tracking-widest uppercase transition-all flex items-center justify-center gap-2 border-2 ${
-                        build 
-                          ? 'bg-blue-600 hover:bg-blue-500 text-white border-blue-400/50 shadow-[0_0_20px_rgba(59,130,246,0.3)]' 
-                          : 'bg-gray-800 text-gray-600 border-transparent cursor-not-allowed'
-                      }`}
+                      className="mt-auto flex w-full items-center justify-center gap-2 border border-cyan-500/30 bg-cyan-500/10 py-4 text-xs font-black uppercase tracking-widest text-cyan-300 transition hover:border-cyan-400 hover:bg-cyan-500/20"
+                      onClick={handleCreateEntity}
                     >
-                      <Save size={18} /> Estabilizar Configuración
+                      <Plus size={16} /> Nueva Entidad
                     </button>
                   </div>
+                )}
 
-                  {/* Right: Biological Context */}
-                  <div className="bg-gray-950 rounded-3xl p-6 border border-gray-800 flex flex-col gap-6 overflow-y-auto custom-scrollbar">
-                    <h3 className="text-[10px] font-black text-purple-400 uppercase tracking-widest flex items-center gap-2">
-                      <Microscope size={14} /> Análisis de Sujeto
-                    </h3>
+                {activeViveroPanel === 'pool' && (
+                  <div className="space-y-4">
+                    <div className="border border-fuchsia-500/20 bg-fuchsia-500/5 p-4">
+                      <div className="text-[9px] font-black uppercase tracking-[0.22em] text-fuchsia-300">
+                        Senal actual
+                      </div>
+                      <div className="mt-2 text-lg font-black uppercase text-fuchsia-100">
+                        {noegenesisHeadline}
+                      </div>
+                      <div className="mt-1 text-[11px] font-mono text-slate-400">
+                        {latestNoegenesisMemory}
+                      </div>
+                    </div>
+                    <div className="grid grid-cols-2 gap-3">
+                      <div className="border border-white/10 bg-black/40 p-3">
+                        <div className="text-[9px] font-mono uppercase text-slate-500">Fragmentos</div>
+                        <div className="mt-1 text-2xl font-black text-white">{noegenesisSignal.poolSize}</div>
+                      </div>
+                      <div className="border border-fuchsia-500/20 bg-black/40 p-3">
+                        <div className="text-[9px] font-mono uppercase text-slate-500">Nucleo G</div>
+                        <div className="mt-1 text-2xl font-black text-fuchsia-200">{noegenesisSignal.reconstruction.toFixed(2)}%</div>
+                      </div>
+                      <div className={`col-span-2 border p-3 ${stabilityTone}`}>
+                        <div className="text-[9px] font-mono uppercase opacity-70">Estabilidad Fractal</div>
+                        <div className="mt-1 flex items-end justify-between gap-3">
+                          <span className="text-2xl font-black">{fractalStability.fractalStability.toFixed(0)}%</span>
+                          <span className="text-[9px] font-mono uppercase opacity-75">
+                            {fractalStability.activeAnchorCount} anclajes / costo {fractalStability.totalStabilityCost.toFixed(0)}%
+                          </span>
+                        </div>
+                        {fractalStability.fractureWarning && (
+                          <div className="mt-2 text-[10px] font-mono leading-relaxed text-red-100/90">
+                            Genesis advierte fractura: el tejido no sostendra estos vinculos despiertos por mucho tiempo.
+                          </div>
+                        )}
+                        {fractalStability.activeAnchorCount > 0 && fractalStability.fractalStability < 40 && (
+                          <button
+                            type="button"
+                            onClick={handleSedateMemoryAnchors}
+                            className="mt-3 w-full border border-red-300/45 bg-red-300 px-3 py-2 text-[10px] font-black uppercase tracking-[0.18em] text-slate-950 shadow-[0_0_24px_rgba(248,113,113,0.22)] transition hover:bg-red-200"
+                          >
+                            Sedar anclajes inestables
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                    <div className="space-y-2">
+                      <div className="flex items-center justify-between gap-3">
+                        <div className="text-[10px] font-black uppercase tracking-widest text-slate-500">
+                          Fragmentos suturables
+                        </div>
+                        {selectedAnchorFragment && (
+                          <div className="text-[9px] font-mono uppercase text-fuchsia-300">
+                            1 preparado
+                          </div>
+                        )}
+                      </div>
+                      {visiblePoolFragments.length === 0 ? (
+                        <div className="border border-white/10 bg-black/30 p-3 text-[10px] font-mono uppercase text-slate-500">
+                          El Pool aun no tiene memoria preservada.
+                        </div>
+                      ) : (
+                        visiblePoolFragments.map(fragment => {
+                          const isPrepared = selectedAnchorFragmentId === fragment.id;
+                          const isAlreadyAnchoredToSelected = Boolean(
+                            selectedRobot?.soulId && !isEligibleAnchorFragment(fragment, selectedRobot.soulId),
+                          );
+                          const fragmentLabel =
+                            fragment.genesisInterference ||
+                            fragment.tacticalTrait ||
+                            fragment.memoryText ||
+                            'Memoria no asignada';
 
-                    {selectedIdentity ? (
-                      <div className="space-y-6">
-                        {/* Traits */}
-                        <div className="space-y-3">
-                          <div className="text-[9px] text-gray-600 font-bold uppercase">Rasgos Adaptativos</div>
-                          <div className="flex flex-wrap gap-2">
-                            {selectedIdentity.traits.map(tid => {
-                              const t = TRAIT_CATALOG[tid];
-                              return (
-                                <span key={tid} className="px-3 py-1 bg-gray-900 border border-purple-500/30 text-purple-300 rounded-full text-[10px] font-bold">
-                                  {t?.name || tid}
-                                </span>
-                              );
-                            })}
+                          return (
+                            <button
+                              key={fragment.id}
+                              onClick={() => {
+                                if (isAlreadyAnchoredToSelected) return;
+                                setSelectedAnchorFragmentId(fragment.id);
+                                setSutureFeedback(null);
+                                setActiveViveroPanel('unit');
+                              }}
+                              disabled={isAlreadyAnchoredToSelected}
+                              className={`w-full border p-3 text-left transition ${
+                                isPrepared
+                                  ? 'vivero-memory-prepared border-fuchsia-400 bg-fuchsia-500/15 text-fuchsia-100'
+                                  : isAlreadyAnchoredToSelected
+                                    ? 'cursor-not-allowed border-white/10 bg-slate-950/50 text-slate-600'
+                                    : 'border-white/10 bg-black/35 text-slate-300 hover:border-fuchsia-400/50 hover:bg-fuchsia-500/10'
+                              }`}
+                            >
+                              <div className="flex items-start justify-between gap-3">
+                                <div className="min-w-0">
+                                  <div className="truncate text-[10px] font-black uppercase">
+                                    {fragmentLabel}
+                                  </div>
+                                  <div className="mt-1 truncate text-[9px] font-mono uppercase text-slate-500">
+                                    Origen {fragment.sourceSoulId} / {fragment.sourceBodyId || 'CHS-desconocido'}
+                                  </div>
+                                </div>
+                                <div className={`shrink-0 text-[9px] font-black uppercase ${
+                                  fragment.genesisEchoLevel ? 'text-fuchsia-200' : 'text-cyan-300'
+                                }`}>
+                                  {isAlreadyAnchoredToSelected ? 'Ya anclado' : isPrepared ? 'Preparado' : 'Preparar'}
+                                </div>
+                              </div>
+                            </button>
+                          );
+                        })
+                      )}
+                    </div>
+                    <div className="space-y-2">
+                      {noegenesisPanelItems.map(item => (
+                        <div key={item.key} className="border border-white/10 bg-black/35 p-3">
+                          <div className="text-[10px] font-black uppercase text-cyan-300">
+                            {item.title}
+                          </div>
+                          <div className="mt-1 whitespace-pre-line text-[10px] font-mono leading-relaxed text-slate-300">
+                            {item.body}
                           </div>
                         </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
 
-                        {/* Psychological Bars */}
-                        <div className="grid grid-cols-2 gap-6">
-                          <div className="space-y-2">
-                            <div className="flex justify-between text-[10px] font-mono">
-                              <span className="text-gray-500 uppercase">Resilencia</span>
-                              <span className="text-white">{(selectedIdentity.psychologicalState?.morale || 0.5).toFixed(1)}</span>
-                            </div>
-                            <div className="h-1.5 bg-gray-900 rounded-full overflow-hidden">
-                              <div className="h-full bg-blue-500" style={{ width: `${(selectedIdentity.psychologicalState?.morale || 0.5) * 100}%` }} />
-                            </div>
-                          </div>
-                          <div className="space-y-2">
-                            <div className="flex justify-between text-[10px] font-mono">
-                              <span className="text-gray-500 uppercase">Trauma</span>
-                              <span className="text-white">{(selectedIdentity.psychologicalState?.traumaCount || 0)}</span>
-                            </div>
-                            <div className="h-1.5 bg-gray-900 rounded-full overflow-hidden">
-                              <div className="h-full bg-red-500" style={{ width: `${Math.min(100, (selectedIdentity.psychologicalState?.traumaCount || 0) * 10)}%` }} />
-                            </div>
-                          </div>
-                        </div>
-
-                        <div className="bg-purple-900/10 border border-purple-500/20 p-4 rounded-2xl">
-                          <div className="text-[9px] text-purple-400 font-bold uppercase mb-2">Comportamiento Dominante</div>
-                          <div className="text-xs text-gray-300 italic font-mono">
-                            "Muestra una predisposición hacia el {selectedIdentity.psychologicalState?.dominantMood?.toLowerCase() || 'equilibrio'} operacional tras {selectedIdentity.battleCount} simulaciones."
-                          </div>
+                {activeViveroPanel === 'unit' && (
+                  <div className="space-y-4">
+                    {!selectedRobot ? (
+                      <div className="flex min-h-56 flex-col items-center justify-center gap-3 text-center text-slate-500">
+                        <Microscope size={42} className="opacity-30" />
+                        <div className="text-xs font-mono uppercase tracking-widest">
+                          Selecciona una unidad desde Unidades
                         </div>
                       </div>
                     ) : (
-                      <div className="flex-1 flex flex-col items-center justify-center text-center">
-                        <Activity size={32} className="text-gray-800 mb-2" />
-                        <span className="text-[10px] text-gray-600 uppercase font-bold">Sin Historial Evolutivo</span>
-                      </div>
-                    )}
+                      <>
+                        <div className="flex items-start justify-between gap-3">
+                          <div className="min-w-0">
+                            <h3 className="truncate text-xl font-black uppercase text-white">{selectedRobot.name}</h3>
+                            <div className="mt-1 truncate text-[10px] font-mono text-cyan-300/70">ID {selectedRobot.id}</div>
+                          </div>
+                          <div className="flex gap-2">
+                            <button onClick={handleClone} className="border border-cyan-500/30 px-3 py-2 text-[10px] font-black uppercase text-cyan-300">
+                              <Copy size={13} className="inline" /> Clonar
+                            </button>
+                            <button onClick={handleDesguazar} className="border border-red-500/30 px-3 py-2 text-[10px] font-black uppercase text-red-300">
+                              <Trash2 size={13} className="inline" /> Desarmar
+                            </button>
+                          </div>
+                        </div>
 
-                    <button 
+                        <div className="grid gap-2 text-[10px] font-mono uppercase text-slate-400">
+                          <span className="truncate border border-cyan-500/10 bg-cyan-500/5 px-2 py-1 text-cyan-300/80">Soul {selectedSoulId}</span>
+                          <span className="truncate border border-emerald-500/10 bg-emerald-500/5 px-2 py-1 text-emerald-300/75">Linaje {selectedLineageId}</span>
+                          <span className="truncate border border-slate-500/10 bg-white/5 px-2 py-1 text-slate-300/75">Cuerpo {selectedBodyId}</span>
+                        </div>
+
+                        <div className="border border-cyan-500/10 bg-cyan-500/5 p-3">
+                          <div className="text-[9px] font-black uppercase tracking-[0.2em] text-cyan-300/80">
+                            Observacion del Vivero
+                          </div>
+                          <div className="mt-1 text-[11px] font-mono leading-relaxed text-slate-300">
+                            {selectedObservation}
+                          </div>
+                        </div>
+
+                        {selectedRobot.inheritedMemory && (
+                          <div className="border border-fuchsia-500/20 bg-fuchsia-500/5 p-3">
+                            <div className="text-[9px] font-black uppercase tracking-[0.2em] text-fuchsia-300">
+                              Noegenesis / Condensacion
+                            </div>
+                            <div className="mt-1 text-[11px] font-mono text-fuchsia-100">
+                              Fragmento: "{selectedRobot.inheritedMemory.memoryText}"
+                            </div>
+                            {selectedRobot.inheritedMemory.sourceSoulId && (
+                              <div className="mt-1 text-[10px] font-mono text-slate-500">
+                                Origen: {selectedRobot.inheritedMemory.sourceSoulId}
+                              </div>
+                            )}
+                          </div>
+                        )}
+
+                        <div className={`border p-3 transition ${
+                          isSuturePrepared
+                            ? 'border-fuchsia-400/45 bg-fuchsia-500/10 shadow-[0_0_28px_rgba(217,70,239,0.16)]'
+                            : 'border-fuchsia-500/20 bg-black/35'
+                        }`}>
+                          <div className="flex items-center justify-between gap-3">
+                            <div>
+                              <div className="text-[9px] font-black uppercase tracking-[0.2em] text-fuchsia-300">
+                                Anclaje de Memoria
+                              </div>
+                              <div className="mt-1 text-[10px] font-mono uppercase text-slate-500">
+                                {selectedActiveAnchors.length > 0
+                                  ? `${selectedActiveAnchors.length} sutura activa`
+                                  : 'Ranura vacia'}
+                              </div>
+                            </div>
+                            <button
+                              onClick={handleAnchorSelectedFragment}
+                              disabled={!anchorCandidate}
+                              className={`shrink-0 border px-3 py-2 text-[10px] font-black uppercase transition ${
+                                anchorCandidate
+                                  ? 'border-fuchsia-300 bg-fuchsia-300 text-slate-950 shadow-[0_0_24px_rgba(217,70,239,0.28)] hover:bg-fuchsia-200'
+                                  : 'cursor-not-allowed border-white/10 bg-slate-900 text-slate-600'
+                              }`}
+                            >
+                              {anchorCandidate ? `Confirmar -${anchorPreviewCost}%` : 'Sin memoria'}
+                            </button>
+                          </div>
+
+                          {selectedMemoryAnchors.length > 0 && (
+                            <div className="mt-3 space-y-2">
+                              {selectedMemoryAnchors.slice(0, 3).map(anchor => {
+                                const source = noegenesisSignal.fragments.find(fragment => fragment.id === anchor.fragmentId);
+                                const isDormant = anchor.status === 'dormant';
+
+                                return (
+                                  <div key={anchor.id} className="border border-white/10 bg-slate-950/60 p-2">
+                                    <div className="flex items-center justify-between gap-2">
+                                      <span className="truncate text-[10px] font-black uppercase text-slate-200">
+                                        {source?.tacticalTrait || source?.memoryText || 'Memoria anclada'}
+                                      </span>
+                                      <span className={`text-[9px] font-mono uppercase ${isDormant ? 'text-slate-500' : 'text-fuchsia-300'}`}>
+                                        {anchor.status}
+                                      </span>
+                                    </div>
+                                    <div className="mt-1 text-[9px] font-mono text-slate-500">
+                                      Costo base {anchor.stabilityCost}% / Origen {source?.sourceSoulId || 'desconocido'}
+                                    </div>
+                                  </div>
+                                );
+                              })}
+                            </div>
+                          )}
+
+                          {anchorCandidate && anchorPreview && (
+                            <div className="mt-3 border border-fuchsia-500/10 bg-fuchsia-500/5 p-2 text-[10px] font-mono leading-relaxed text-slate-300">
+                              <div className="text-[9px] font-black uppercase tracking-[0.18em] text-fuchsia-300">
+                                {anchorCandidateLabel}
+                              </div>
+                              <div className="mt-1">
+                                Fragmento: {anchorCandidateText}
+                              </div>
+                              <div className="suture-thread mt-3 h-1.5 border border-fuchsia-500/10 bg-slate-950">
+                                <div
+                                  className={`h-full transition-all duration-500 ${
+                                    anchorPreview.projectedStability.fractureWarning ? 'bg-red-400' : 'bg-fuchsia-300'
+                                  }`}
+                                  style={{
+                                    width: `${Math.max(2, anchorPreview.projectedStability.fractalStability)}%`,
+                                  }}
+                                />
+                              </div>
+                              <div className="mt-1 text-slate-500">
+                                Impacto proyectado -{anchorPreview.totalCost}% / Estabilidad tras sutura {anchorPreview.projectedStability.fractalStability.toFixed(0)}%
+                              </div>
+                              {anchorPreview.saturationCost > 0 && (
+                                <div className="mt-1 text-amber-300/80">
+                                  Tension por memoria adicional: +{anchorPreview.saturationCost}%.
+                                </div>
+                              )}
+                            </div>
+                          )}
+                        </div>
+
+                        <div className="space-y-3">
+                          <div className="text-[10px] font-black uppercase tracking-widest text-slate-500">
+                            Ensamblaje
+                          </div>
+                          {(['SISTEMA', 'ARMA', 'MOVIMIENTO'] as const).map(slot => {
+                            const keyMap = { SISTEMA: 'sistema', ARMA: 'arma', MOVIMIENTO: 'movimiento' } as const;
+                            const partId = build?.parts[keyMap[slot]];
+                            const part = partId ? PARTS_DB[partId] : null;
+
+                            return (
+                              <button
+                                key={slot}
+                                onClick={() => setActiveModalSlot(slot)}
+                                className="flex w-full items-center justify-between border border-white/10 bg-black/40 p-3 text-left transition hover:border-cyan-500/50"
+                              >
+                                <span>
+                                  <span className="block text-[9px] font-bold uppercase text-slate-500">{slot}</span>
+                                  <span className="block text-sm font-black uppercase text-white">{part?.name || 'Vacio'}</span>
+                                </span>
+                                <span className="text-[10px] font-black uppercase text-cyan-300">Modificar</span>
+                              </button>
+                            );
+                          })}
+                          <button
+                            onClick={handleSave}
+                            disabled={!build}
+                            className={`w-full border-2 py-3 text-xs font-black uppercase tracking-widest transition ${
+                              build
+                                ? 'border-cyan-400 bg-cyan-500 text-black shadow-[0_0_20px_rgba(34,211,238,0.3)]'
+                                : 'cursor-not-allowed border-transparent bg-slate-800 text-slate-600'
+                            }`}
+                          >
+                            Estabilizar Configuracion
+                          </button>
+                        </div>
+                      </>
+                    )}
+                  </div>
+                )}
+
+                {activeViveroPanel === 'deploy' && (
+                  <div className="space-y-4">
+                    <div className="grid grid-cols-5 gap-2">
+                      {deploymentUnits.map((unit, index) => {
+                        const isActiveSlot = activeDeploymentSlot === index;
+
+                        return (
+                          <div key={index} className="relative min-w-0">
+                            <button
+                              onClick={() => handleSelectDeploymentSlot(index)}
+                              className={`h-16 w-full border px-2 text-left transition ${
+                                isActiveSlot
+                                  ? 'border-cyan-400 bg-cyan-500/20 text-cyan-100 shadow-[0_0_12px_rgba(34,211,238,0.25)]'
+                                  : unit
+                                    ? 'border-cyan-500/30 bg-black/50 text-slate-200 hover:border-cyan-400'
+                                    : 'border-white/10 bg-black/30 text-slate-600 hover:border-cyan-500/40 hover:text-cyan-400'
+                              }`}
+                              title={unit ? unit.name : `Slot ${index + 1} vacante`}
+                            >
+                              <div className="text-[10px] font-black uppercase tracking-widest">S{index + 1}</div>
+                              <div className="truncate text-[9px] font-mono uppercase">
+                                {unit ? unit.name : 'Vacante'}
+                              </div>
+                            </button>
+                            {unit && (
+                              <button
+                                onClick={(event) => {
+                                  event.stopPropagation();
+                                  clearDeploymentSlot(index);
+                                }}
+                                className="absolute -right-1.5 -top-1.5 flex h-5 w-5 items-center justify-center rounded-full border border-red-500/40 bg-black text-red-400 hover:bg-red-500 hover:text-black"
+                                title={`Liberar slot ${index + 1}`}
+                              >
+                                <X size={11} />
+                              </button>
+                            )}
+                          </div>
+                        );
+                      })}
+                    </div>
+                    <div className="border border-white/10 bg-black/35 p-3 text-[10px] font-mono uppercase text-slate-400">
+                      {activeDeploymentUnit
+                        ? `Slot ${activeDeploymentSlot + 1}: ${activeDeploymentUnit.name}`
+                        : `Slot ${activeDeploymentSlot + 1}: selecciona una unidad desde Unidades`}
+                      <div className="mt-1 text-[9px] text-emerald-300/70">
+                        Formacion guardada automaticamente.
+                      </div>
+                    </div>
+                    <button
                       onClick={handleDeploy}
-                      className="mt-auto w-full py-5 rounded-2xl bg-gradient-to-r from-emerald-600 to-teal-600 hover:from-emerald-500 hover:to-teal-500 text-white font-black text-xl tracking-[0.2em] uppercase shadow-lg shadow-emerald-900/20 flex items-center justify-center gap-4 transition-all active:scale-95"
+                      disabled={assignedDeploymentCount === 0}
+                      className={`w-full py-4 text-base font-black uppercase tracking-[0.18em] shadow-lg transition active:scale-95 ${
+                        assignedDeploymentCount > 0
+                          ? 'bg-cyan-500 text-black shadow-cyan-900/30 hover:bg-cyan-300'
+                          : 'cursor-not-allowed bg-slate-800 text-slate-600 shadow-none'
+                      }`}
                     >
-                      <Play size={24} fill="currentColor" /> Iniciar Combate
+                      <Play size={22} fill="currentColor" className="mr-2 inline" />
+                      Desplegar {assignedDeploymentCount > 0 ? `x${assignedDeploymentCount}` : ''}
                     </button>
                   </div>
-                </div>
-              </motion.div>
-            )}
-          </AnimatePresence>
-        </section>
-      </main>
+                )}
+              </div>
+            </div>
+          </motion.aside>
+        )}
+      </AnimatePresence>
 
       <PartsSelectorModal
         isOpen={activeModalSlot !== null}

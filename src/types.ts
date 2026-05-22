@@ -1,7 +1,59 @@
 // Types maintained for now to avoid breaking changes, 
 // but starting to formalize the split.
 
-export type GameState = 'setup' | 'playing' | 'gameover' | 'workshop' | 'tutorial';
+import type {
+  BodyId,
+  InheritedNoegenesisMemory,
+  LineageId,
+  NoegenesisMemoryEvent,
+  SoulId,
+} from './systems/noegenesis/NoegenesisTypes';
+
+export type GameState = 'setup' | 'playing' | 'gameover' | 'workshop' | 'tutorial' | 'history';
+
+export interface BattleUnitStats {
+  kills: number;
+  deaths: number;
+  damageDealt: number;
+  damageTaken: number;
+  abilitiesUsed?: Record<string, number>;
+}
+
+export type CombatEventType =
+  | 'ability_used'
+  | 'ability_effect_applied'
+  | 'synergy_triggered'
+  | 'combo_started';
+
+export interface CombatEvent {
+  id: string;
+  type: CombatEventType;
+  timestamp: number;
+  sourceId?: string;
+  sourceName?: string;
+  targetId?: string;
+  targetName?: string;
+  abilityId?: string;
+  abilityName?: string;
+  comboId?: string;
+  comboName?: string;
+  value?: number;
+  message?: string;
+  tags?: string[];
+  meta?: Record<string, string | number | boolean | null>;
+}
+
+export interface BattleSummary {
+  id: string;
+  timestamp: number;
+  durationSeconds: number;
+  winner: string;
+  winningTeam: string;
+  robotStats: Record<string, BattleUnitStats>;
+  combatEvents?: CombatEvent[];
+  noegenesisEvents?: NoegenesisMemoryEvent[];
+  genesisReconstruction?: number;
+}
 
 // --- NEW STRUCTURE ---
 
@@ -82,6 +134,10 @@ export interface RobotConfig {
   id: string;
   classId: string;
   name: string;
+  soulId?: SoulId;
+  lineageId?: LineageId;
+  bodyId?: BodyId;
+  inheritedMemory?: InheritedNoegenesisMemory;
   health: number;
   speed: number;
   damage: number;
@@ -98,12 +154,23 @@ export interface RobotConfig {
   logicChains?: LogicChain[];
   equippedChips?: string[]; // Array of chip IDs
   configVersion?: number;
+  robotAbilities?: string[]; // IDs de habilidades desbloqueadas por piezas equipadas
+  passiveAbilities?: string[]; // IDs de habilidades pasivas derivadas de piezas u organos
+
+  // Piezas equipadas (IDs de PARTS_DB)
+  parts?: {
+    system?:   string; // SISTEMA
+    weapon?:   string; // ARMA
+    movement?: string; // MOVIMIENTO
+  };
   
   // Persisted Living Metrics
   trauma?: number;
   morale?: number;
+  organs?: SyntheticOrgan[];
   cognitiveSignature?: CognitiveSignature;
   behaviors?: BehaviorProtocol[];
+  history?: { time: string, log: string }[];
 }
 
 export type ComboTag = 'anti-swarm' | 'burst' | 'survival' | 'flank' | 'stealth' | 'utility' | 'mobility' | 'control';
@@ -208,11 +275,147 @@ export interface SocialBond {
   sharedCombatEvents: number;
 }
 
+// ── Organ Behavioral Profile ───────────────────────────────────────────────
+export type OrganBehaviorProfile =
+  | 'predatory'      // hunts weakened targets, ignores morale loss
+  | 'defensive'      // prioritizes survival, retreats when below 30% HP
+  | 'supportive'     // gravitates toward allies, reduces aggression
+  | 'berserker'      // aggression surges when damaged, ignores retreat signals
+  | 'parasitic'      // absorbs energy from nearby defeated units
+  | 'phantom'        // erratic repositioning, unpredictable movement
+  | 'collective'     // amplified by ally proximity (hive logic)
+  | 'entropic';      // becomes more chaotic as combat extends
+
+export type OrganPsychTrait =
+  | 'aggression' | 'obsession' | 'paranoia' | 'empathy'
+  | 'dissociation' | 'resilience' | 'submission' | 'frenzy';
+
+export type OrganRarity = 'STANDARD' | 'ADVANCED' | 'EXPERIMENTAL' | 'FORBIDDEN';
+
+// ── Sistema de Resonancias Emergentes (SRE) ────────────────────────────────
+// Traits organizados en 6 capas semánticas.
+// Un "organismo" acumula traits de sus partes físicas + órganos instalados.
+// La ResonanceEngine detecta combinaciones y evalúa catalizadores contextuales.
+
+export type TraitLayer = 'physical' | 'cognitive' | 'social' | 'metabolic' | 'spatial' | 'entropic';
+
+export type ComponentTrait =
+  // ── FÍSICO: propiedades de masa, energía y balística ──────────────────
+  | 'kinetic'               // Proyectil físico de masa elevada
+  | 'high_frequency'        // Cadencia de disparo muy alta
+  | 'thermal'               // Plasma / calor / energía calorífica
+  | 'unstable'              // Inestabilidad estructural — riesgo/recompensa
+  // ── COGNITIVO: disposición mental e identidad táctica ─────────────────
+  | 'predatory'             // Orientación cazador-presa activa
+  | 'phantom'               // Impredecible, movimiento erático
+  | 'overclock'             // Supera los límites nominales del sistema
+  | 'entropic'              // Introduce caos deliberado y creciente
+  // ── SOCIAL: lógica colectiva y comunicación entre unidades ───────────
+  | 'collective'            // Lógica de colmena, amplificado por aliados
+  | 'swarm_link'            // Conectado a red de enjambre
+  | 'beacon'                // Emite señal de posición a aliados cercanos
+  // ── METABÓLICO: consumo, absorción y ciclo de recursos ────────────────
+  | 'regenerative'          // Capacidad de autorreparación activa
+  | 'metabolic'             // Procesa y absorbe recursos del entorno
+  | 'bioelectric'           // Señal eléctrica biológica — puede encadenar
+  // ── ESPACIAL: locomoción, masa y posicionamiento táctico ──────────────
+  | 'rapid_repositioning'   // Alta movilidad táctica
+  | 'heavy_frame'           // Inercia alta — lento pero denso y estable
+  | 'light_frame'           // Maniobrabilidad extrema, baja masa
+  | 'phase';                // Travesía de materia / reposicionamiento cuántico
+
+// Condiciones de combate que deben cumplirse para que una resonancia se active.
+// Si no se cumplen los catalizadores, los traits existen pero el fenómeno no emerge.
+export interface ResonanceCatalyst {
+  aggressionMin?: number;       // robot.aggressiveness > X
+  hpMaxPercent?: number;        // currentHealth/health < X (0-1)
+  enemyDistanceMax?: number;    // pixels, distancia al enemigo más cercano
+  allyCountMin?: number;        // aliados activos dentro de radio (200px)
+  traumaMin?: number;           // robot.trauma > X
+  moraleMax?: number;           // robot.morale < X (bajo moral / pánico)
+  entropyMin?: number;          // robot.tacticalEntropy > X
+}
+
+// Efecto que una resonancia activa produce sobre el estado vivo del robot.
+export interface ResonanceEffect {
+  aggressionMod?: number;        // Modificador aditivo de agresividad
+  evasionMod?: number;           // Modificador aditivo de evasión
+  fireRateMultiplier?: number;   // Multiplicador de cadencia (cooldown / multiplier)
+  damageMultiplier?: number;     // Multiplicador de daño base
+  healOnKillBonus?: number;      // HP extra recuperada al destruir objetivo
+  behaviorFlag?: string;         // Flag de silhouette para rendering ('liquid_fire', etc.)
+  cognitiveShift?: CognitiveSignature; // Fuerza una firma cognitiva
+  visualDistortion?: 'vibrate' | 'pulse_red' | 'chain_lines' | 'glitch' | 'corrupt_name';
+}
+
+// Definición estática de una resonancia (tabla en ResonanceEngine.ts)
+export interface ResonanceDefinition {
+  id: string;
+  name: string;                    // Nombre narrativo del fenómeno
+  requiredTraits: ComponentTrait[]; // Todos deben estar presentes
+  catalyst: ResonanceCatalyst;     // Condiciones contextuales adicionales
+  effect: ResonanceEffect;
+  baseStability: number;           // 0–1: reproducibilidad base
+  isSecret: boolean;               // Si comienza oculto en el Codex
+  loreHint: string;                // Pista especulativa visible antes de descubrimiento completo
+}
+
+// Resultado de una evaluación en runtime (puede fallar por inestabilidad)
+export interface ResonanceEvent {
+  definitionId: string;
+  triggered: boolean;              // ¿Se activó esta vez? (probabilístico por stability)
+  stabilityRoll: number;           // El roll que se usó (0-1)
+  activeEffect: ResonanceEffect | null;
+}
+
+// Estado vivo de una resonancia activa en el robot durante combate
+export interface ActiveResonance {
+  definitionId: string;
+  name: string;
+  effect: ResonanceEffect;
+  activatedAtFrame: number;
+  isUnstable: boolean;             // Si el stabilityRoll fue bajo (<0.3)
+}
+
+// Entrada del Codex Arqueológico — especulativa, incompleta, escrita por observadores
+export interface ObservedPhenomenon {
+  reactionId: string;
+  name: string;                    // Nombre completo (solo si isFullyNamed)
+  isFullyNamed: boolean;           // False = aparece como "??? PATRÓN NO IDENTIFICADO"
+  firstObservedBy: string;         // Nombre del robot
+  firstObservedWave: number;
+  observationCount: number;
+  confirmedTraits: ComponentTrait[];  // Traits que el sistema pudo correlacionar
+  unknownTraitCount: number;          // Cuántos traits siguen sin identificar
+  avgStability: number;            // Promedio de stabilityRoll observados
+  isFullyMapped: boolean;          // Si se conoce la causa completa
+  speculativeNote: string;         // Texto lore generativo — confuso, incompleto
+  isCognitiveDrift: boolean;       // Si es rsn_deriva_cognitiva (renderizado especial)
+}
+
+export interface OrganAIDirective {
+  targetPriority?: 'low_health' | 'high_threat' | 'nearest' | 'isolated' | 'allied_support';
+  combatRole?: 'flanker' | 'brawler' | 'sniper' | 'support' | 'disruptor';
+  aggressionDelta?: number;
+  evasionDelta?: number;
+  selfPreservationMod?: number;
+  allyAttachmentRate?: number;
+}
+
 export interface SyntheticOrgan {
   id: string;
   name: string;
-  type: 'CORE' | 'ACTUATOR' | 'SENSORY' | 'METABOLIC';
+  codename: string;
+  type: 'CORE' | 'ACTUATOR' | 'SENSORY' | 'METABOLIC' | 'NEURAL' | 'CHIMERIC';
+  rarity: OrganRarity;
+  lore: string;
   description: string;
+  warningText: string;
+  behaviorProfile: OrganBehaviorProfile;
+  psychologicalDrift: OrganPsychTrait[];
+  aiDirective: OrganAIDirective;
+  visualSignature: string;
+  traits?: ComponentTrait[];       // SRE: etiquetas funcionales para resonancias
   bonusStats?: Partial<RobotState>;
   grantedAbilities?: string[];
 }
@@ -232,6 +435,8 @@ export interface RobotState extends RobotConfig {
   state: RobotStateEnum;
   respawnTimer?: number;
   isBoss?: boolean;
+  isHordeUnit?: boolean;
+  hordeRole?: string;
   
   // Prestige Data
   prestigeLevel?: number;
@@ -263,6 +468,9 @@ export interface RobotState extends RobotConfig {
   energy: number;
   maxEnergy: number;
 
+  // SRE — Resonancias Emergentes (runtime, recalculadas cada vez que cambian los órganos)
+  activeResonances?: ActiveResonance[];
+
   // Fusion & Lineage
   fusionId?: string;
   mergedFrom?: string[]; // IDs of original units
@@ -287,6 +495,7 @@ export interface RobotState extends RobotConfig {
   abilityCooldowns?: Record<string, number>;
   
   // Tactical Emergence
+  battleStats?: BattleUnitStats;
   recentActions: ActionStep[];
   currentActionWindow: number; // Ticks for recording
   lastKillsInWindow: number;
@@ -320,6 +529,8 @@ export interface Projectile {
   weaponType?: 'blaster' | 'plasma' | 'gauss';
   radius?: number;
   life?: number;
+  pierces?: number;
+  piercedIds?: string[];
 }
 
 export interface Particle {
@@ -331,6 +542,16 @@ export interface Particle {
   decay: number;
   color: string;
   size: number;
+  kind?: 'spark' | 'ring' | 'beam' | 'glyph' | 'hex' | 'ray' | 'scanline' | 'ghost' | 'shard' | 'trail' | 'sigil';
+  maxSize?: number;
+  lineWidth?: number;
+  label?: string;
+  rotation?: number;
+  endX?: number;
+  endY?: number;
+  sides?: number;
+  width?: number;
+  height?: number;
 }
 
 export interface Obstacle {

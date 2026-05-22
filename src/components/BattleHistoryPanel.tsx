@@ -2,7 +2,8 @@ import React, { useState, useEffect } from 'react';
 import { BattleHistoryManager } from '../utils/BattleHistoryManager';
 import { BattleSummary } from '../types';
 import { generateBattleTitle, generateBattleMoments } from '../utils/NarrativeEngine';
-import { ArrowLeft, Trash2, Trophy, Skull, Clock, Zap, Shield } from 'lucide-react';
+import { getPlayerBattleUnitIds, isLikelyPlayerUnitId } from '../utils/battleSummaryFilters';
+import { ArrowLeft, Trash2, Trophy, Skull, Clock, Zap, Shield, Database } from 'lucide-react';
 
 interface Props {
   onBack: () => void;
@@ -33,6 +34,13 @@ export default function BattleHistoryPanel({ onBack }: Props) {
   });
 
   const formatDuration = (s: number) => `${Math.floor(s / 60)}m ${Math.floor(s % 60)}s`;
+
+  const formatNoegenesisType = (type: string) => {
+    if (type === 'genesis_echo') return 'Eco G';
+    if (type === 'fragment_preserved') return 'Fragmento preservado';
+    if (type === 'memory_absorbed') return 'Memoria absorbida';
+    return type.replaceAll('_', ' ');
+  };
 
   return (
     <div className="w-full h-full flex flex-col bg-gray-950 text-gray-100">
@@ -97,7 +105,14 @@ export default function BattleHistoryPanel({ onBack }: Props) {
             const win = isWin(selected);
             const title = generateBattleTitle(selected, win);
             const moments = generateBattleMoments(selected);
-            const unitIds = Object.keys(selected.robotStats);
+            const allUnitIds = Object.keys(selected.robotStats);
+            const unitIds = getPlayerBattleUnitIds(selected);
+            const hiddenUnitCount = Math.max(0, allUnitIds.length - unitIds.length);
+            const combatEvents = (selected.combatEvents ?? [])
+              .filter(event => event.type === 'synergy_triggered' || event.type === 'ability_used' || event.type === 'combo_started')
+              .slice(-8)
+              .reverse();
+            const noegenesisEvents = selected.noegenesisEvents ?? [];
             return (
               <div className="flex-1 overflow-y-auto p-6">
 
@@ -138,15 +153,64 @@ export default function BattleHistoryPanel({ onBack }: Props) {
                   </div>
                 )}
 
+                {combatEvents.length > 0 && (
+                  <div className="mb-6">
+                    <h3 className="text-xs font-bold text-gray-500 uppercase tracking-widest mb-3 flex items-center gap-2">
+                      <Zap size={12} className="text-cyan-400" /> Telemetria de Combate
+                    </h3>
+                    <div className="space-y-2">
+                      {combatEvents.map(event => (
+                        <div key={event.id} className="rounded-xl border border-cyan-500/15 bg-cyan-500/5 p-3">
+                          <div className="mb-1 text-[10px] font-black uppercase tracking-widest text-cyan-300">
+                            {event.type.replaceAll('_', ' ')}
+                          </div>
+                          <div className="text-sm text-gray-300">
+                            {event.message || event.comboName || event.abilityName || event.abilityId}
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
+
+                {noegenesisEvents.length > 0 && (
+                  <div className="mb-6">
+                    <h3 className="text-xs font-bold text-gray-500 uppercase tracking-widest mb-3 flex items-center gap-2">
+                      <Database size={12} className="text-fuchsia-400" /> Noegenesis
+                    </h3>
+                    <div className="space-y-2">
+                      {noegenesisEvents.map(event => (
+                        <div key={event.id} className="rounded-xl border border-fuchsia-500/15 bg-fuchsia-500/5 p-3">
+                          <div className="mb-1 text-[10px] font-black uppercase tracking-widest text-fuchsia-300">
+                            {formatNoegenesisType(event.type)}
+                          </div>
+                          <div className="font-mono text-xs text-fuchsia-100">{event.message}</div>
+                          {event.detail && <div className="mt-1 whitespace-pre-line text-xs text-gray-500">{event.detail}</div>}
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
+
                 {/* Stats por unidad */}
                 <div>
                   <h3 className="text-xs font-bold text-gray-500 uppercase tracking-widest mb-3 flex items-center gap-2">
                     <Shield size={12} className="text-blue-400" /> Registro de Unidades
                   </h3>
+                  {hiddenUnitCount > 0 && (
+                    <div className="mb-3 rounded-xl border border-gray-700/40 bg-gray-900/40 p-3 text-xs text-gray-500">
+                      {hiddenUnitCount} entidades temporales o enemigas ocultas para mantener la crónica centrada en tus autómatas.
+                    </div>
+                  )}
                   <div className="space-y-2">
+                    {unitIds.length === 0 && (
+                      <div className="rounded-xl border border-gray-700/50 bg-gray-900/40 p-4 text-sm text-gray-500">
+                        No hay unidades del jugador registradas en esta crónica.
+                      </div>
+                    )}
                     {unitIds.map(uid => {
                       const s = selected.robotStats[uid];
-                      const isPlayer = uid.startsWith('player');
+                      const isPlayer = isLikelyPlayerUnitId(uid);
                       return (
                         <div key={uid} className={`p-3 rounded-xl border ${isPlayer ? 'bg-blue-500/5 border-blue-500/20' : 'bg-gray-800/30 border-gray-700/50'}`}>
                           <div className="flex items-center justify-between mb-2">

@@ -1,6 +1,6 @@
 import { GlobalRNG } from "./shared/deterministicRNG";
-import React, { useState, useCallback, useEffect } from 'react';
-import { GameState, RobotConfig, RobotState, LogMessage } from './types';
+import React, { useState, useCallback, useEffect, useRef } from 'react';
+import { GameState, RobotConfig, RobotState, LogMessage, BattleSummary, BattleUnitStats, CombatEvent } from './types';
 import SetupScreen from './components/SetupScreen';
 import Dashboard from './components/Dashboard';
 import Workshop from './components/Workshop';
@@ -13,13 +13,17 @@ import { generateAdvice, AdviceTip } from './utils/AdviceEngine';
 import PostBattleAdviceModal from './components/PostBattleAdviceModal';
 import { UnitIdentityManager } from './utils/UnitIdentityManager';
 import { activatePrestige } from './game/PrestigeManager';
+import { CombatEventBus } from './game/CombatEventBus';
+import { NoegenesisMemoryEngine } from './systems/noegenesis/NoegenesisMemoryEngine';
+import type { NoegenesisMemoryEvent } from './systems/noegenesis/NoegenesisTypes';
+import { isPlayerControlledBattleUnit } from './utils/battleSummaryFilters';
 
 
 let nextLogId = 0;
 
 export default function App() {
-  const [gameState, setGameState] = useState<GameState>('playing');
-  const [activeUnitsConfig, setActiveUnitsConfig] = useState<RobotConfig[]>(ROBOT_CONFIGS);
+  const [gameState, setGameState] = useState<GameState>('setup');
+  const [activeUnitsConfig, setActiveUnitsConfig] = useState<RobotConfig[]>([]);
   
   const searchParams = new URLSearchParams(window.location.search);
   const roomId = searchParams.get('room');
@@ -28,6 +32,11 @@ export default function App() {
   const [logs, setLogs] = useState<LogMessage[]>([]);
   const [activeUnitsStats, setActiveUnitsStats] = useState<RobotState[]>([]);
   const [winner, setWinner] = useState<string | null>(null);
+  const [battleRunId, setBattleRunId] = useState(0);
+  const [postBattleTips, setPostBattleTips] = useState<AdviceTip[]>([]);
+  const [postBattleNoegenesisEvents, setPostBattleNoegenesisEvents] = useState<NoegenesisMemoryEvent[]>([]);
+  const battleStartTimeRef = useRef(Date.now());
+  const combatEventsRef = useRef<CombatEvent[]>([]);
   const [dataShards, setDataShards] = useState<number>(() => {
     const saved = localStorage.getItem('dataShards');
     return saved ? parseInt(saved, 10) : 2350;
@@ -70,9 +79,19 @@ export default function App() {
     localStorage.setItem('sessionConfig', JSON.stringify(sessionConfig));
   }, [sessionConfig]);
 
+  useEffect(() => {
+    return CombatEventBus.subscribe(event => {
+      combatEventsRef.current = [...combatEventsRef.current, event].slice(-300);
+    });
+  }, []);
+
   const handleUpdateCustomConfig = (updated: RobotConfig) => {
+    const versioned = {
+      ...updated,
+      configVersion: (updated.configVersion || 0) + 1,
+    };
     setCustomConfigs(prev => {
-      const next = prev.map(c => c.id === updated.id ? updated : c);
+      const next = prev.map(c => c.id === versioned.id ? versioned : c);
       localStorage.setItem('customBlueprints', JSON.stringify(next));
       return next;
     });
@@ -99,6 +118,13 @@ export default function App() {
     setActiveUnitsConfig(units);
     setLogs([]);
     setWinner(null);
+    setPostBattleTips([]);
+    setPostBattleNoegenesisEvents([]);
+    setActiveUnitsStats([]);
+    combatEventsRef.current = [];
+    CombatEventBus.resetRecent();
+    battleStartTimeRef.current = Date.now();
+    setBattleRunId(prev => prev + 1);
     setGameState('playing');
   };
 
@@ -188,6 +214,7 @@ export default function App() {
 
   const handleSaveBlueprint = (newConfig: RobotConfig, cost: number) => {
     handleSaveCustomConfig(newConfig, cost);
+    setSessionConfig(prev => ({ ...prev, robotId: newConfig.id }));
     setGameState('setup');
   };
 
@@ -218,7 +245,52 @@ export default function App() {
     });
   }, [prestige?.fragmentMultiplier]);
 
-  const handleGameOver = useCallback((winName: string, winningTeam: string) => {
+  const handleGameOver = useCallback((winName: string, winningTeam: string, finalUnits?: RobotState[]) => {
+    const unitsForSummary = finalUnits && finalUnits.length > 0 ? finalUnits : activeUnitsStats;
+    const playerUnitsForSummary = unitsForSummary.filter(isPlayerControlledBattleUnit);
+    const unitsForStats = playerUnitsForSummary.length > 0 ? playerUnitsForSummary : unitsForSummary;
+    const robotStats = unitsForStats.reduce<Record<string, BattleUnitStats>>((acc, unit) => {
+      const stats = unit.battleStats;
+      acc[unit.id] = {
+        kills: stats?.kills ?? 0,
+        deaths: stats?.deaths ?? (unit.currentHealth <= 0 ? 1 : 0),
+        damageDealt: stats?.damageDealt ?? 0,
+        damageTaken: stats?.damageTaken ?? 0,
+        abilitiesUsed: stats?.abilitiesUsed ?? {},
+      };
+      return acc;
+    }, {});
+    const noegenesisEvents = NoegenesisMemoryEngine.getPostBattleHighlights({
+      since: battleStartTimeRef.current - 1000,
+      limit: 2,
+    });
+    const genesisReconstruction = NoegenesisMemoryEngine.getGenesisReconstruction();
+
+    const summary: BattleSummary = {
+      id: `battle_${Date.now()}`,
+      timestamp: Date.now(),
+      durationSeconds: Math.max(1, Math.round((Date.now() - battleStartTimeRef.current) / 1000)),
+      winner: winName,
+      winningTeam,
+      robotStats,
+      combatEvents: combatEventsRef.current,
+      noegenesisEvents,
+      genesisReconstruction,
+    };
+
+    const unitClassMap = unitsForStats.reduce<Record<string, string>>((acc, unit) => {
+      if (isPlayerControlledBattleUnit(unit)) {
+        acc[unit.id] = unit.classId;
+      }
+      return acc;
+    }, {});
+
+    BattleHistoryManager.addSummary(summary);
+    UnitIdentityManager.updateAfterBattle(summary, unitClassMap);
+    setPostBattleTips(generateAdvice(summary));
+    setPostBattleNoegenesisEvents(noegenesisEvents);
+    if (finalUnits) setActiveUnitsStats(finalUnits);
+
     setWinner(winName);
     setGameState('gameover');
     handleLog(`Simulación finalizada. Victoria: ${winName} (${winningTeam})`, 'info');
@@ -236,7 +308,7 @@ export default function App() {
 
     // Save brains to localStorage for all units
     setActiveUnitsStats(prevStats => {
-      prevStats.forEach(unit => {
+      unitsForSummary.forEach(unit => {
         localStorage.setItem(`brain_${unit.classId}`, JSON.stringify({
           aggressiveness: unit.aggressiveness,
           evasion: unit.evasion
@@ -244,17 +316,12 @@ export default function App() {
       });
 
       // 🧬 Actualizar identidad persistente y métricas (Trauma/Moral)
-      const unitClassMap: Record<string, string> = {};
-      prevStats.forEach(unit => {
-        unitClassMap[unit.id] = unit.classId;
-      });
-
       // UPDATE customBlueprints with living metrics
       setCustomConfigs(prevConfigs => {
         const nextConfigs = [...prevConfigs];
         let changed = false;
 
-        prevStats.forEach(unit => {
+        unitsForSummary.forEach(unit => {
           if (unit.team === 'player' && !unit.isSummon) {
              const idx = nextConfigs.findIndex(c => c.id === unit.id);
              if (idx !== -1) {
@@ -262,10 +329,14 @@ export default function App() {
                    ...nextConfigs[idx],
                    trauma: unit.trauma,
                    morale: unit.morale,
+                   soulId: unit.soulId,
+                   lineageId: unit.lineageId,
+                   bodyId: unit.bodyId,
                    cognitiveSignature: unit.cognitiveSignature,
                    behaviors: unit.behaviors,
                    aggressiveness: unit.aggressiveness,
                    evasion: unit.evasion,
+                   history: unit.history || nextConfigs[idx].history,
                 };
                 changed = true;
              }
@@ -281,7 +352,7 @@ export default function App() {
       return prevStats;
     });
 
-  }, [handleLog]);
+  }, [activeUnitsStats, handleLog]);
 
   const handleRestart = () => {
     setGameState('setup');
@@ -289,6 +360,22 @@ export default function App() {
     setActiveUnitsStats([]);
     setLogs([]);
     setWinner(null);
+    setPostBattleNoegenesisEvents([]);
+    combatEventsRef.current = [];
+    CombatEventBus.resetRecent();
+  };
+
+  const handleRetryBattle = () => {
+    setWinner(null);
+    setPostBattleTips([]);
+    setPostBattleNoegenesisEvents([]);
+    setLogs([]);
+    setActiveUnitsStats([]);
+    combatEventsRef.current = [];
+    CombatEventBus.resetRecent();
+    battleStartTimeRef.current = Date.now();
+    setBattleRunId(prev => prev + 1);
+    setGameState('playing');
   };
 
   const handlePrestigeAction = () => {
@@ -316,24 +403,26 @@ export default function App() {
     setActiveUnitsConfig([]);
     setLogs([]);
     setWinner(null);
+    combatEventsRef.current = [];
+    CombatEventBus.resetRecent();
     setShowResetConfirm(false);
   };
 
   const renderHeader = () => (
     <>
-      <header className="p-4 lg:p-6 border-b border-gray-800 flex justify-between items-center bg-gray-900/50 backdrop-blur-md sticky top-0 z-20">
-        <div className="flex items-center gap-3">
-          <div className="p-2 bg-blue-500/20 rounded-lg">
+      <header className="p-3 sm:p-4 lg:p-6 border-b border-gray-800 flex justify-between items-center gap-3 bg-gray-900/50 backdrop-blur-md sticky top-0 z-20">
+        <div className="flex items-center gap-2 sm:gap-3 min-w-0">
+          <div className="p-2 bg-blue-500/20 rounded-lg shrink-0">
             <Cpu className="text-blue-400" size={24} />
           </div>
-          <div>
-            <h1 className="text-xl font-bold tracking-tight text-transparent bg-clip-text bg-gradient-to-r from-blue-400 to-emerald-400">
+          <div className="min-w-0">
+            <h1 className="text-base sm:text-xl font-bold tracking-tight text-transparent bg-clip-text bg-gradient-to-r from-blue-400 to-emerald-400 truncate">
               Arquitecto de Núcleos
             </h1>
-            <p className="text-xs text-gray-400 uppercase tracking-widest">Panel de Control</p>
+            <p className="hidden sm:block text-xs text-gray-400 uppercase tracking-widest">Panel de Control</p>
           </div>
         </div>
-        <div className="flex items-center gap-2">
+        <div className="flex items-center gap-2 shrink-0">
           <button
             onClick={() => setShowResetConfirm(true)}
             className="flex items-center justify-center p-2 rounded-xl bg-gray-800 hover:bg-red-900/50 text-gray-300 hover:text-red-400 transition-colors border border-gray-700"
@@ -348,7 +437,7 @@ export default function App() {
           >
             <BookOpen size={20} className="text-blue-400" />
           </button>
-          <div className="flex items-center gap-2 bg-gray-950 px-4 py-2 rounded-xl border border-gray-800 shadow-inner">
+          <div className="flex items-center gap-2 bg-gray-950 px-3 sm:px-4 py-2 rounded-xl border border-gray-800 shadow-inner">
             <Database className="text-teal-400" size={16} />
             <span className="font-mono font-bold text-teal-400">{dataShards}</span>
             <span className="text-xs text-gray-500 uppercase tracking-widest hidden sm:inline">FD</span>
@@ -383,10 +472,8 @@ export default function App() {
 
   if (gameState === 'setup') {
     return (
-      <div className="min-h-screen bg-gray-950 text-gray-100 font-sans flex flex-col h-screen overflow-hidden">
-        {renderHeader()}
-        <main className="flex-1 overflow-y-auto p-4 lg:p-8">
-          <SetupScreen 
+      <div className="h-[100dvh] overflow-hidden bg-gray-950 text-gray-100 font-sans">
+        <SetupScreen 
           onDeploy={handleDeploy} 
           dataShards={dataShards}
           customConfigs={customConfigs}
@@ -403,7 +490,6 @@ export default function App() {
           sessionConfig={sessionConfig}
           onChangeSessionConfig={setSessionConfig}
         />
-        </main>
       </div>
     );
   }
@@ -436,25 +522,46 @@ export default function App() {
     );
   }
 
+  if (gameState === 'history') {
+    return (
+      <div className="min-h-screen bg-gray-950 text-gray-100 font-sans flex flex-col h-screen overflow-hidden">
+        {renderHeader()}
+        <main className="flex-1 overflow-hidden">
+          <BattleHistoryPanel onBack={() => setGameState('setup')} />
+        </main>
+      </div>
+    );
+  }
+
   if (activeUnitsConfig.length === 0) return null;
 
   return (
-    <Dashboard
-      activeUnitsConfig={activeUnitsConfig}
-      logs={logs}
-      activeUnitsStats={activeUnitsStats}
-      onLog={handleLog}
-      onStatsUpdate={handleStatsUpdate}
-      onReward={handleReward}
-      onSaveConfig={handleSaveCustomConfig}
-      onPrestige={handlePrestigeAction}
-      prestige={prestige}
-      onGameOver={handleGameOver}
-      winner={winner}
-      onRestart={handleRestart}
-      roomId={roomId}
-      isMultiplayer={isMultiplayer}
-      dataShards={dataShards}
-    />
+    <>
+      <div key={battleRunId} className="contents">
+        <Dashboard
+          activeUnitsConfig={activeUnitsConfig}
+          logs={logs}
+          activeUnitsStats={activeUnitsStats}
+          onLog={handleLog}
+          onStatsUpdate={handleStatsUpdate}
+          onReward={handleReward}
+          onSaveConfig={handleSaveCustomConfig}
+          onPrestige={handlePrestigeAction}
+          prestige={prestige}
+          onGameOver={handleGameOver}
+          roomId={roomId}
+          isMultiplayer={isMultiplayer}
+          dataShards={dataShards}
+        />
+      </div>
+      {winner && (
+        <PostBattleAdviceModal
+          tips={postBattleTips}
+          noegenesisEvents={postBattleNoegenesisEvents}
+          onReturnToGarage={handleRestart}
+          onRetry={handleRetryBattle}
+        />
+      )}
+    </>
   );
 }

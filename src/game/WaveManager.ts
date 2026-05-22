@@ -1,6 +1,8 @@
 import { getBiomeForWave } from '../constants';
 import { WaveConfig, EnemyInstance, RobotState } from '../types';
 
+const NEXT_WAVE_DELAY_MS = 7000;
+
 export class WaveManager {
   private currentWave: number = 1;
   public isWaveActive: boolean = false;
@@ -46,7 +48,7 @@ export class WaveManager {
     this.downtimeStartTime = 0;
 
     // Spawn inicial
-    const initialBatch = Math.min(3, this.currentConfig.enemyCount);
+    const initialBatch = Math.min(5, this.currentConfig.enemyCount);
     this.spawnEnemyBatch(initialBatch);
 
     // Loop de spawns continuos
@@ -71,10 +73,10 @@ export class WaveManager {
     const biome = getBiomeForWave(wave);
     // Mutación enemiga por tomarse mucho tiempo
     const timePenaltyMult = Math.min(2.0, 1.0 + (downtimeS / 60) * 0.5); 
-    const baseEnemies = 5;
+    const baseEnemies = 8;
     const isBossWave = wave % 5 === 0;
-    const enemyCount = isBossWave ? 1 : Math.min(35, Math.floor(baseEnemies * Math.pow(1.12, wave - 1) * (1 + downtimeS / 120)));
-    const spawnInterval = Math.max(0.2, (2.2 - wave * 0.08) / timePenaltyMult);
+    const enemyCount = isBossWave ? 1 : Math.min(80, Math.floor(baseEnemies * Math.pow(1.13, wave - 1) * (1 + downtimeS / 120)));
+    const spawnInterval = Math.max(0.12, (1.65 - wave * 0.045) / timePenaltyMult);
 
     return {
       waveNumber: wave,
@@ -98,7 +100,7 @@ export class WaveManager {
         const activeRobots = this.getRobots().filter(r => r.state === 'ACTIVE');
         if (activeRobots.length === 0) return; 
 
-        const batch = Math.min(2, remaining);
+        const batch = Math.min(4, remaining);
         this.spawnEnemyBatch(batch);
       }
     }, this.currentConfig.spawnInterval * 1000);
@@ -120,19 +122,32 @@ export class WaveManager {
     const isBoss = Math.random() < (this.currentConfig?.bossChance ?? 0);
     const biome = getBiomeForWave(wave);
     const timePenalty = (this.currentConfig as any)?.hpMultiplier || 1.0;
+    const spawnRadius = Math.min(this.arenaWidth, this.arenaHeight) * 0.42;
+    const spawnAngle = Math.random() * Math.PI * 2;
+    const spawnDistance = Math.sqrt(Math.random()) * spawnRadius;
+    const spawnX = (this.arenaWidth / 2) + Math.cos(spawnAngle) * spawnDistance;
+    const spawnY = (this.arenaHeight / 2) + Math.sin(spawnAngle) * spawnDistance;
     
     // Ecological Caste Determination
     const roll = Math.random();
     let family = 'soldier';
-    if (roll < 0.2) family = 'scavenger'; 
-    else if (roll < 0.35 && wave > 10) family = 'replicator';
-    else if (roll < 0.45 && wave > 20) family = 'colossus';
+    if (roll < 0.18) family = 'scavenger';
+    else if (roll < 0.30 && wave >= 2) family = 'brawler';
+    else if (roll < 0.40 && wave >= 3) family = 'parasite';
+    else if (roll < 0.48 && wave >= 4) family = 'summoner';
+    else if (roll < 0.54 && wave >= 6) family = 'necromancer';
+    else if (roll < 0.64 && wave > 8) family = 'replicator';
+    else if (roll < 0.72 && wave > 14) family = 'colossus';
     
     if (isBoss) family = 'apex';
 
-    const baseHP = family === 'scavenger' ? 20 : 
-                   family === 'replicator' ? 80 : 
-                   family === 'colossus' ? 250 : 50;
+    const baseHP = family === 'scavenger' ? 14 :
+                   family === 'brawler' ? 46 :
+                   family === 'parasite' ? 38 :
+                   family === 'summoner' ? 52 :
+                   family === 'necromancer' ? 70 :
+                   family === 'replicator' ? 60 :
+                   family === 'colossus' ? 180 : 34;
 
     return {
       id: Math.random().toString(36).substr(2, 9),
@@ -140,10 +155,17 @@ export class WaveManager {
       hp: baseHP * biome.enemyModifiers.hpMultiplier * timePenalty,
       maxHp: baseHP * biome.enemyModifiers.hpMultiplier * timePenalty,
       position: { 
-        x: Math.random() * this.arenaWidth, 
-        y: Math.random() * this.arenaHeight 
+        x: spawnX,
+        y: spawnY,
       },
-      speed: 1.5 * biome.enemyModifiers.speedMultiplier * (family === 'scavenger' ? 1.8 : family === 'colossus' ? 0.6 : 1),
+      speed: 1.5 * biome.enemyModifiers.speedMultiplier * (
+        family === 'scavenger' ? 1.8 :
+        family === 'brawler' ? 1.35 :
+        family === 'parasite' ? 1.15 :
+        family === 'summoner' ? 0.82 :
+        family === 'necromancer' ? 0.72 :
+        family === 'colossus' ? 0.6 : 1
+      ),
       isBoss,
     };
   }
@@ -154,7 +176,7 @@ export class WaveManager {
     this.enemiesAlive = Math.max(0, this.enemiesAlive - 1);
     
     // Log para depuración interna (aunque no lo veamos, ayuda a la consistencia)
-    if (this.totalSpawned >= this.currentConfig.enemyCount && (this.enemiesAlive === 0 || this.getEnemyCount() === 0)) {
+    if (this.totalSpawned >= this.currentConfig.enemyCount && this.getEnemyCount() === 0) {
       this.completeWave();
     }
   }
@@ -171,10 +193,10 @@ export class WaveManager {
 
     console.log(`[WaveManager] Oleada ${this.currentWave} Completada. Entrando en Sueño de Máquina.`);
     
-    // Automatic start: 30s
+    // Automatic start: short downtime so the arena does not look frozen.
     this.nextWaveTimeoutId = setTimeout(() => {
         this.startWave(this.currentWave + 1);
-    }, 30000);
+    }, NEXT_WAVE_DELAY_MS);
   }
 
   handlePlayerFailure() {

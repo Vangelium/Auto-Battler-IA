@@ -116,12 +116,12 @@ export default function UnitDetailsModal({ unitConfig, unitState, allRobots = []
                    </div>
                 </div>
                 <div>
-                   <div className="text-[9px] text-gray-500 uppercase font-mono mb-1">Trauma</div>
+                   <div className="text-[9px] text-gray-500 uppercase font-mono mb-1">Sobrecarga</div>
                    <div className="flex items-center gap-2">
                       <div className="flex-1 h-1 bg-gray-800 rounded-full overflow-hidden">
-                        <div className="h-full bg-red-400" style={{ width: `${Math.min(100, (unitState.trauma || 0) * 10)}%` }} />
+                        <div className="h-full bg-cyan-400" style={{ width: `${Math.min(100, (unitState.trauma || 0) * 10)}%` }} />
                       </div>
-                      <span className="text-[10px] font-mono text-red-300">{(unitState.trauma || 0)}</span>
+                      <span className="text-[10px] font-mono text-cyan-300">{(unitState.trauma || 0)}</span>
                    </div>
                 </div>
               </div>

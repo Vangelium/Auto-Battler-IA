@@ -1,4 +1,4 @@
-import { NaturalScience } from '../ai/NaturalScience';
+import { NaturalScience, triggerVampireHeal, triggerBerserkerCascade, tickEntropicDrift } from '../ai/NaturalScience';
 import { LogicChain, AIReactionWeights, ThreatAnalysis, ActionMemory, Projectile, RobotState, ComboDefinition } from '../types';
 
 export class AIBrain {
@@ -223,11 +223,16 @@ export class AIBrain {
     };
 
     // Organic behavior distribution
-    if (robot.aggressiveness > 0.9 && robot.speed > 3) addBehavior('MELEE', 0.8);
+    if (robot.aggressiveness > 0.9 && robot.speed > 0.75) addBehavior('MELEE', 0.8);
     if (robot.resonanceScore > 4) addBehavior('SUPPORT', 0.6);
     if (robot.resonanceLevel > 2) addBehavior('SUMMONER', 0.5);
     if (robot.currentEntropy > 0.6) addBehavior('PARASITE', 0.4);
     if (robot.evasion > 0.7) addBehavior('SURVIVALIST', 0.9);
+    if (robot.evasion > 0.65 && robot.aggressiveness > 0.55) addBehavior('STALKER', 0.65);
+    if ((robot.defense || 0) > 0 || robot.chassisType === 'heavy' || (robot.hiveCompatibility || 0) > 0.75) {
+      addBehavior('GUARDIAN', 0.55);
+    }
+    if ((robot.currentEntropy || 0) > 0.75 || robot.resonanceLevel > 3) addBehavior('SPLITTER', 0.45);
     if (robot.isBoss) {
       addBehavior('SUMMONER', 1.0);
       addBehavior('GUARDIAN', 0.8);
@@ -352,7 +357,7 @@ export class AIBrain {
     this.saveWeights();
   }
 
-  public evaluateHit(robotId: string, damage: number) {
+  public evaluateHit(robotId: string, damage: number, robot?: RobotState) {
     const pending = this.pendingActions.get(robotId);
     
     // Got hit! Drop mood significantly (panic / trauma)
@@ -362,6 +367,12 @@ export class AIBrain {
     this.weights.aggressiveness = Math.max(0.1, this.weights.aggressiveness - 0.05);
     this.weights.evasion = Math.min(1, this.weights.evasion + 0.05);
     this.weights.panicLevel = Math.min(1, this.weights.panicLevel + 0.1);
+
+    // Organ hook: Nodo Berserk cascades aggression when damaged
+    if (robot) {
+      const damageRatio = damage / (robot.health || 100);
+      triggerBerserkerCascade(robot, damageRatio);
+    }
 
     if (!pending) {
         this.saveWeights();
@@ -389,15 +400,17 @@ export class AIBrain {
     this.pendingActions.delete(robotId);
   }
 
-  public evaluateSuccess(robotId: string, type: 'kill' | 'damage') {
+  public evaluateSuccess(robotId: string, type: 'kill' | 'damage', robot?: RobotState) {
     // Boost aggression and confidence
     if (type === 'kill') {
-      this.updateMood(0.15); // Big confidence boost
+      this.updateMood(0.15);
       this.weights.aggressiveness = Math.min(1.2, this.weights.aggressiveness + 0.1);
       this.weights.evasion = Math.max(0.1, this.weights.evasion - 0.02);
       this.weights.panicLevel = Math.max(0, this.weights.panicLevel - 0.2);
+      // Organ hook: Reactor Vampírico heals on kill
+      if (robot) triggerVampireHeal(robot);
     } else {
-      this.updateMood(0.02); // Small steady confidence build
+      this.updateMood(0.02);
       this.weights.aggressiveness = Math.min(1.2, this.weights.aggressiveness + 0.02);
     }
     this.saveWeights();
@@ -415,9 +428,25 @@ export class AIBrain {
       this.weights.aggressiveness = Math.min(1.2, this.weights.aggressiveness + 0.01);
     }
 
-    // Sync with robot instance
-    robot.aggressiveness = this.weights.aggressiveness;
-    robot.evasion = this.weights.evasion;
+    // Sync with robot instance — but RESPECT organ-modified baselines.
+    // Organs write their directives into robot.aggressiveness/evasion at deploy time.
+    // The brain only nudges from that organ-modified base, never overwriting it blindly.
+    const organAgg = (robot as any)._organBaseAgg;
+    const organEva = (robot as any)._organBaseEva;
+    if (organAgg !== undefined) {
+      // Brain learning nudges are additive on top of the organ baseline
+      robot.aggressiveness = Math.max(0, Math.min(2.0, organAgg + (this.weights.aggressiveness - 0.5)));
+    } else {
+      robot.aggressiveness = this.weights.aggressiveness;
+    }
+    if (organEva !== undefined) {
+      robot.evasion = Math.max(0, Math.min(1.0, organEva + (this.weights.evasion - 0.5)));
+    } else {
+      robot.evasion = this.weights.evasion;
+    }
+    // Organ hook: Inyector de Entropía drifts behavior over time
+    const frameCount = (robot as any)._frameCount || 0;
+    tickEntropicDrift(robot, frameCount);
   }
 
   public evaluateEvadedThreat(threatId: string, activeUnits: RobotState[]) {

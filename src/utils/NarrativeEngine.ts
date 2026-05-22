@@ -1,4 +1,5 @@
 import { BattleSummary } from '../types';
+import { getPlayerBattleUnitIds } from './battleSummaryFilters';
 import { UnitIdentity, TRAIT_CATALOG } from './UnitIdentityManager';
 
 // ============================================================
@@ -84,7 +85,17 @@ export interface BattleMoment {
 
 export function generateBattleMoments(summary: BattleSummary): BattleMoment[] {
   const moments: BattleMoment[] = [];
-  const unitIds = Object.keys(summary.robotStats);
+  const unitIds = getPlayerBattleUnitIds(summary);
+  const synergyEvents = (summary.combatEvents ?? []).filter(event => event.type === 'synergy_triggered');
+
+  if (synergyEvents.length > 0) {
+    const lastSynergy = synergyEvents[synergyEvents.length - 1];
+    moments.push({
+      icon: '*',
+      text: `Sinergia activada: ${lastSynergy.comboName || lastSynergy.comboId || 'evento desconocido'}`,
+      type: 'highlight',
+    });
+  }
 
   // ¿Hubo un "carry"? (alguien con 2+ kills)
   const topKiller = unitIds
