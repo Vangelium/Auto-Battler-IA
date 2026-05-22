@@ -12,8 +12,13 @@
  *  - Habilidades PASSIVE se registran en passiveAbilities para que Arena las aplique
  */
 
-import { RobotConfig } from '../types';
+import type { RobotConfig } from '../types';
 import { PARTS_DB } from '../data/partsData';
+import {
+  createWeaponFrameConfig,
+  resolveWeaponFirePattern,
+  resolveWeaponTarjetIds,
+} from '../game/WeaponTarjetEngine';
 
 const PART_ID_ALIASES: Record<string, string> = {
   prot_light: 'part_radar',
@@ -145,6 +150,15 @@ export function applyPartsToConfig(base: RobotConfig): RobotConfig {
 
     const wt = WEAPON_TYPE_MAP[weaponPart.id];
     if (wt) result.weaponType = wt;
+
+    const weaponFrame = createWeaponFrameConfig(weaponPart.id, base.weaponTarjets ?? base.weaponFrame?.installedTarjets);
+    if (weaponFrame) {
+      result.weaponFrame = weaponFrame;
+      result.weaponTarjets = resolveWeaponTarjetIds(result);
+    }
+
+    const firePattern = resolveWeaponFirePattern(result);
+    if (firePattern) result.firePattern = { ...firePattern };
 
     if (weaponPart.activeAbility.type === 'ACTIVE') {
       abilities.push(weaponPart.activeAbility.id);

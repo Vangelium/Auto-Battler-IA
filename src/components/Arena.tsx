@@ -22,6 +22,17 @@ import { ProjectileCombatSystem, getPlayerDamageFeedback } from '../game/Project
 import type { AreaControlVisualKind } from '../game/AreaControlVisualFeedback';
 import { spawnMobilityBurstVisual, type MobilityVisualKind } from '../game/MobilityVisualFeedback';
 import {
+  getProjectileVisualProfile,
+  spawnMuzzleFlashVisual,
+  type OffensiveVisualFamily,
+} from '../game/OffensiveVisualFeedback';
+import {
+  buildFirePatternShots,
+  isExpandedFirePattern,
+  resolveFirePattern,
+  type FirePatternShot,
+} from '../game/FirePatternEngine';
+import {
   COMBAT_DASH_SPEED_MULTIPLIER,
   DRONE_SPEED_SCALE,
   HUSK_SPEED_FLOOR,
@@ -36,6 +47,11 @@ import { handleRobotDeath, updateRespawn, findSafeSpawnLocation, notifyRelationa
 import { getEffectiveDamage, getEffectiveSpeed, getEffectiveHealthMax } from '../utils/robotStats';
 import { AudioEcology } from '../utils/AudioEcology';
 import { NoegenesisMemoryEngine } from '../systems/noegenesis/NoegenesisMemoryEngine';
+
+type PendingFirePatternShot = FirePatternShot & {
+  angle: number;
+  muzzlePower: number;
+};
 
 function lineIntersectsLine(
   x1: number, y1: number, x2: number, y2: number,
@@ -523,6 +539,63 @@ function drawControlAffectedSurface(ctx: CanvasRenderingContext2D, robot: RobotS
   drawHexPath(ctx, radius, 0);
   ctx.stroke();
   ctx.setLineDash([]);
+  ctx.restore();
+}
+
+function getOffenseImpactSurfacePalette(kind: OffensiveVisualFamily) {
+  switch (kind) {
+    case 'plasma':
+      return { color: '#38bdf8', accent: '#a5f3fc' };
+    case 'gauss':
+      return { color: '#e5e7eb', accent: '#ffffff' };
+    case 'kinetic':
+      return { color: '#f59e0b', accent: '#fde68a' };
+    case 'nova':
+      return { color: '#ef4444', accent: '#fca5a5' };
+    default:
+      return { color: '#60a5fa', accent: '#bfdbfe' };
+  }
+}
+
+function drawOffenseImpactSurface(ctx: CanvasRenderingContext2D, robot: RobotState, now: number): void {
+  const view = robot as any;
+  const impactPulse = Math.max(0, (view.__offenseImpactTimer || 0) / 24);
+  const criticalPulse = Math.max(0, (view.__criticalImpactTimer || 0) / 28);
+  if (impactPulse <= 0 && criticalPulse <= 0) return;
+
+  const kind = (view.__offenseImpactKind || 'blaster') as OffensiveVisualFamily;
+  const palette = getOffenseImpactSurfacePalette(kind);
+  const intensity = Math.max(0.35, Math.min(1.7, view.__offenseImpactIntensity || 0.55));
+  const radius = robot.radius * (1.05 + intensity * 0.32 + criticalPulse * 0.35);
+
+  ctx.save();
+  ctx.globalAlpha = Math.min(0.86, impactPulse * 0.52 + criticalPulse * 0.62);
+  ctx.shadowColor = criticalPulse > 0 ? palette.accent : palette.color;
+  ctx.shadowBlur = 10 + criticalPulse * 20;
+  ctx.strokeStyle = criticalPulse > 0 ? palette.accent : palette.color;
+  ctx.lineWidth = 1.2 + intensity + criticalPulse;
+  ctx.rotate(now / (kind === 'gauss' || kind === 'kinetic' ? 220 : 360));
+
+  if (kind === 'gauss' || kind === 'kinetic') {
+    ctx.beginPath();
+    ctx.moveTo(-radius * 1.25, 0);
+    ctx.lineTo(radius * 1.25, 0);
+    ctx.moveTo(0, -radius * 0.55);
+    ctx.lineTo(0, radius * 0.55);
+    ctx.stroke();
+  } else {
+    drawHexPath(ctx, radius, 0);
+    ctx.stroke();
+  }
+
+  if (criticalPulse > 0) {
+    ctx.globalAlpha = Math.min(0.95, criticalPulse * 0.75);
+    ctx.setLineDash([4, 6]);
+    drawHexPath(ctx, radius * 1.45, -now / 520);
+    ctx.stroke();
+    ctx.setLineDash([]);
+  }
+
   ctx.restore();
 }
 
@@ -1164,6 +1237,60 @@ const Arena = React.memo(function Arena({ activeUnitsConfig, onLog, onStatsUpdat
 
     const addFloatingText = (x: number, y: number, text: string, color: string) => {
       enqueueFloatingText(x, y, text, color);
+    };
+
+    const spawnFirePatternShot = (robot: RobotState, shot: PendingFirePatternShot) => {
+      const weaponType = shot.weaponType ?? robot.weaponType;
+      projectilesRef.current.push({
+        id: `proj_${Date.now()}_${GlobalRNG.random().toString(36).substr(2, 9)}`,
+        x: shot.x,
+        y: shot.y,
+        vx: shot.vx,
+        vy: shot.vy,
+        damage: shot.damage,
+        ownerId: robot.id,
+        active: true,
+        life: shot.life,
+        color: shot.color,
+        radius: shot.radius,
+        weaponType,
+        pierces: shot.pierces,
+      });
+      spawnMuzzleFlashVisual({
+        shooter: robot,
+        particles: particlesRef.current,
+        weaponType,
+        angle: shot.angle,
+        power: shot.muzzlePower,
+      });
+    };
+
+    const queueOrSpawnFirePatternShot = (robot: RobotState, shot: FirePatternShot, angle: number, muzzlePower: number) => {
+      const pendingShot: PendingFirePatternShot = { ...shot, angle, muzzlePower };
+      if (pendingShot.delayFrames <= 0) {
+        spawnFirePatternShot(robot, pendingShot);
+        return;
+      }
+
+      const pending = ((robot as any).__pendingFirePatternShots ?? []) as PendingFirePatternShot[];
+      pending.push(pendingShot);
+      (robot as any).__pendingFirePatternShots = pending;
+    };
+
+    const flushPendingFirePatternShots = (robot: RobotState) => {
+      const pending = ((robot as any).__pendingFirePatternShots ?? []) as PendingFirePatternShot[];
+      if (pending.length === 0) return;
+
+      const remaining: PendingFirePatternShot[] = [];
+      pending.forEach(shot => {
+        const nextShot = { ...shot, delayFrames: shot.delayFrames - 1 };
+        if (nextShot.delayFrames <= 0) {
+          spawnFirePatternShot(robot, nextShot);
+        } else {
+          remaining.push(nextShot);
+        }
+      });
+      (robot as any).__pendingFirePatternShots = remaining;
     };
 
     const emitLabResult = (detail: {
@@ -2160,6 +2287,7 @@ const Arena = React.memo(function Arena({ activeUnitsConfig, onLog, onStatsUpdat
       }
 
       if (robot.currentCooldown > 0) robot.currentCooldown--;
+      flushPendingFirePatternShots(robot);
 
       // Tactical Scribe Window Management
       robot.currentActionWindow = (robot.currentActionWindow || 0) + 1;
@@ -2788,6 +2916,7 @@ const Arena = React.memo(function Arena({ activeUnitsConfig, onLog, onStatsUpdat
         if (decider && brain && timeSinceEval > evalLatency) {
           robot.lastAIEvalTimer = Date.now() + Math.random() * 20;
           const threats = brain.analyzeThreats(robot, projectilesRef.current);
+          (robot as any).__recentIncomingProjectiles = threats.length;
           brain.updateTactics(robot, threats);
 
           const enemyCount = allUnits.filter(u => u.id !== robot.id && u.team !== robot.team && u.currentHealth > 0).length;
@@ -2991,36 +3120,54 @@ const Arena = React.memo(function Arena({ activeUnitsConfig, onLog, onStatsUpdat
             robot.activeAbilityId = null;
           }
 
-          projectilesRef.current.push({
-            id: `proj_${Date.now()}_${GlobalRNG.random().toString(36).substr(2, 9)}`,
-            x: robot.x + Math.cos(shootAngle) * robot.radius,
-            y: robot.y + Math.sin(shootAngle) * robot.radius,
-            vx: Math.cos(shootAngle) * finalSpeed,
-            vy: Math.sin(shootAngle) * finalSpeed,
-            damage: finalDamage, ownerId: robot.id, active: true, life: 100,
-            color: kineticActive ? '#f59e0b' : (shadowBonus > 1 ? '#ffffff' : robot.color),
-            radius: kineticActive ? 6 : 4,
-            weaponType: robot.weaponType,
-            pierces: gaussPierces || undefined,
+          const projectileColor = kineticActive ? '#f59e0b' : (shadowBonus > 1 ? '#ffffff' : robot.color);
+          const projectileRadius = kineticActive ? 6 : 4;
+          const muzzlePower = kineticActive ? 1.35 : shadowBonus > 1 ? 1.15 : 1;
+          const enemyCountForWeaponDoctrine = allUnits.filter(u => u.team !== robot.team && u.currentHealth > 0).length;
+          const firePattern = resolveFirePattern(robot, {
+            distanceToTarget: distance,
+            enemyCount: enemyCountForWeaponDoctrine,
+            incomingProjectiles: ((robot as any).__recentIncomingProjectiles ?? 0),
+            hpPercent: robot.currentHealth / getEffectiveHealthMax(robot),
+          });
+          const firePatternShots = buildFirePatternShots({
+            shooter: robot,
+            pattern: firePattern,
+            angle: shootAngle,
+            speed: finalSpeed,
+            damage: finalDamage,
+            color: projectileColor,
+            radius: projectileRadius,
+            life: 100,
+            pierces: gaussPierces,
+          });
+
+          firePatternShots.forEach(shot => {
+            const shotAngle = Math.atan2(shot.vy, shot.vx);
+            const cadencePower = shot.burstIndex > 0 ? muzzlePower * 0.82 : muzzlePower;
+            queueOrSpawnFirePatternShot(robot, shot, shotAngle, cadencePower);
           });
 
           // Pasivo rapid_fire: 25% probabilidad de disparo doble
-          if (passives.includes('rapid_fire') && GlobalRNG.random() < 0.25) {
+          if (passives.includes('rapid_fire') && !isExpandedFirePattern(firePattern) && GlobalRNG.random() < 0.25) {
             const spread = 0.08;
-            projectilesRef.current.push({
-              id: `proj_rf_${Date.now()}_${GlobalRNG.random().toString(36).substr(2, 6)}`,
-              x: robot.x + Math.cos(shootAngle + spread) * robot.radius,
-              y: robot.y + Math.sin(shootAngle + spread) * robot.radius,
-              vx: Math.cos(shootAngle + spread) * finalSpeed,
-              vy: Math.sin(shootAngle + spread) * finalSpeed,
+            buildFirePatternShots({
+              shooter: robot,
+              pattern: { mode: 'single', lanes: 1 },
+              angle: shootAngle + spread,
+              speed: finalSpeed,
               damage: finalDamage * 0.7,
-              ownerId: robot.id, active: true, life: 80,
-              color: robot.color, radius: 3, weaponType: robot.weaponType,
+              color: robot.color,
+              radius: 3,
+              life: 80,
+              pierces: 0,
+            }).forEach(shot => {
+              queueOrSpawnFirePatternShot(robot, shot, Math.atan2(shot.vy, shot.vx), 0.72);
             });
           }
           
           // Record core action
-          const enemiesCount = allUnits.filter(u => u.team !== robot.team && u.currentHealth > 0).length;
+          const enemiesCount = enemyCountForWeaponDoctrine;
           TacticalScribe.recordAction(robot, 'shoot', enemiesCount);
 
           robot.currentCooldown = robot.cooldown;
@@ -3383,6 +3530,18 @@ const Arena = React.memo(function Arena({ activeUnitsConfig, onLog, onStatsUpdat
           (robot as any).__controlAffectedTimer--;
         }
 
+        if ((robot as any).__offenseImpactTimer > 0) {
+          (robot as any).__offenseImpactTimer--;
+        }
+
+        if ((robot as any).__criticalImpactTimer > 0) {
+          (robot as any).__criticalImpactTimer--;
+        }
+
+        if ((robot as any).__offenseImpactIntensity > 0) {
+          (robot as any).__offenseImpactIntensity = Math.max(0, (robot as any).__offenseImpactIntensity - 0.035);
+        }
+
         if ((robot as any).stressShieldCooldown > 0) {
           (robot as any).stressShieldCooldown--;
         }
@@ -3690,7 +3849,7 @@ const Arena = React.memo(function Arena({ activeUnitsConfig, onLog, onStatsUpdat
       }
 
       // Projectile cleanup and limits
-      if (projectilesRef.current.length > 100) projectilesRef.current.splice(0, projectilesRef.current.length - 100);
+      if (projectilesRef.current.length > 180) projectilesRef.current.splice(0, projectilesRef.current.length - 180);
       projectilesRef.current = projectilesRef.current.filter(p => p.active);
     }
     } // End of else
@@ -3855,28 +4014,37 @@ const Arena = React.memo(function Arena({ activeUnitsConfig, onLog, onStatsUpdat
 
       // Draw Projectiles
       projectilesRef.current.forEach(p => {
-        ctx.fillStyle = p.color;
-        ctx.beginPath();
-        
-        if (p.weaponType === 'plasma') {
-          ctx.arc(p.x, p.y, 4, 0, Math.PI * 2);
-          ctx.shadowBlur = 12;
-          ctx.shadowColor = p.color;
-          ctx.fill();
-        } else if (p.weaponType === 'gauss') {
+        const profile = getProjectileVisualProfile(p);
+        const angle = Math.atan2(p.vy, p.vx);
+
+        ctx.fillStyle = profile.color;
+        ctx.shadowBlur = profile.glow;
+        ctx.shadowColor = profile.color;
+
+        if (profile.family === 'gauss' || profile.family === 'kinetic') {
           ctx.save();
           ctx.translate(p.x, p.y);
-          ctx.rotate(Math.atan2(p.vy, p.vx));
-          ctx.fillStyle = '#ffffff';
-          ctx.fillRect(-8, -1, 16, 2);
+          ctx.rotate(angle);
+          ctx.fillStyle = profile.accent;
+          ctx.fillRect(-profile.length * 0.48, -profile.width / 2, profile.length, profile.width);
+          if (profile.family === 'kinetic') {
+            ctx.fillStyle = profile.color;
+            ctx.fillRect(-profile.length * 0.2, -profile.width, profile.length * 0.42, profile.width * 2);
+          }
           ctx.restore();
-          ctx.shadowBlur = 5;
-          ctx.shadowColor = p.color;
+        } else if (profile.family === 'plasma' || profile.family === 'nova') {
+          const radius = profile.coreRadius * (profile.family === 'nova' ? 1.2 : 1);
+          ctx.beginPath();
+          ctx.arc(p.x, p.y, radius, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.beginPath();
+          ctx.arc(p.x, p.y, radius * 1.75, 0, Math.PI * 2);
+          ctx.strokeStyle = profile.accent;
+          ctx.lineWidth = profile.family === 'nova' ? 2.2 : 1.4;
+          ctx.stroke();
         } else {
-          // Blaster or default
-          ctx.arc(p.x, p.y, 2.5, 0, Math.PI * 2);
-          ctx.shadowBlur = 3;
-          ctx.shadowColor = p.color;
+          ctx.beginPath();
+          ctx.arc(p.x, p.y, profile.coreRadius, 0, Math.PI * 2);
           ctx.fill();
         }
         
@@ -4601,6 +4769,7 @@ const Arena = React.memo(function Arena({ activeUnitsConfig, onLog, onStatsUpdat
 
         drawAreaControlSurface(ctx, robot, Date.now());
         drawControlAffectedSurface(ctx, robot, Date.now());
+        drawOffenseImpactSurface(ctx, robot, Date.now());
         drawMobilityPulseSurface(ctx, robot, Date.now());
         drawRepairPulseSurface(ctx, robot, Date.now());
 

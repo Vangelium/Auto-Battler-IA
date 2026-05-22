@@ -8,6 +8,10 @@ import {
   spawnShieldAbsorbVisual,
   spawnShieldBreakVisual,
 } from './ShieldVisualFeedback';
+import {
+  spawnProjectileImpactVisual,
+  spawnProjectileTrailVisual,
+} from './OffensiveVisualFeedback';
 
 interface ProjectileCombatContext {
   canvasWidth: number;
@@ -457,16 +461,7 @@ export class ProjectileCombatSystem {
       projectile.x += projectile.vx;
       projectile.y += projectile.vy;
 
-      particles.push({
-        x: projectile.x,
-        y: projectile.y,
-        vx: projectile.vx * -0.1,
-        vy: projectile.vy * -0.1,
-        life: 1,
-        decay: 0.1,
-        color: projectile.color,
-        size: 2,
-      });
+      spawnProjectileTrailVisual({ projectile, particles });
 
       let hitRobot = false;
 
@@ -585,7 +580,13 @@ export class ProjectileCombatSystem {
           }
 
           onLog(`${target.name} recibe ${projectile.damage} de dano.`, 'combat');
-          spawnDamageParticles(particles, projectile);
+          spawnProjectileImpactVisual({
+            projectile,
+            target,
+            particles,
+            damage: finalDamage,
+            isCritical: damageFeedback.globalRedFlash !== null || finalDamage / Math.max(1, target.health) > 0.28,
+          });
 
           if (target.currentHealth <= 0 && owner.comboState && !owner.comboState.isFinished) {
             const comboOwnerBrain = brains.get(owner.classId);

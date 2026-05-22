@@ -5,6 +5,7 @@ import { TacticalScribe } from './TacticalScribe';
 import { BasicComboAction } from './AbilityPool';
 import { spawnAreaControlVisual } from '../game/AreaControlVisualFeedback';
 import { spawnMobilityBurstVisual } from '../game/MobilityVisualFeedback';
+import { spawnMuzzleFlashVisual } from '../game/OffensiveVisualFeedback';
 
 // ─────────────────────────────────────────────────────────────────────────────
 // COMBO EXECUTOR
@@ -109,6 +110,13 @@ export class ComboExecutor {
           color: robot.color,
           radius: 4,
           weaponType: robot.weaponType,
+        });
+        spawnMuzzleFlashVisual({
+          shooter: robot,
+          particles,
+          weaponType: robot.weaponType,
+          angle: shootAngle,
+          power: 0.9,
         });
         robot.currentCooldown = robot.cooldown;
         break;

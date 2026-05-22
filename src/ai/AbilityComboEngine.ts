@@ -6,6 +6,7 @@ import type { AbilitySynergyDefinition } from '../data/abilitySynergies';
 import { spawnAreaControlVisual, type AreaControlVisualKind } from '../game/AreaControlVisualFeedback';
 import { CombatFeedback } from '../game/CombatFeedback';
 import type { CombatEventInput } from '../game/CombatEventBus';
+import { spawnMuzzleFlashVisual } from '../game/OffensiveVisualFeedback';
 import { GlobalRNG } from '../shared/deterministicRNG';
 import { Particle, Projectile, RobotState } from '../types';
 
@@ -74,7 +75,7 @@ function applySynergyEffect(
   args: AbilityComboArgs,
   enemies: RobotState[]
 ): SynergyEffectResult {
-  const { robot, abilityId, allUnits, target, targetAngle, projectiles, recordDamage } = args;
+  const { robot, abilityId, allUnits, target, targetAngle, projectiles, particles, recordDamage } = args;
   const effect = synergy.effect;
 
   switch (effect.type) {
@@ -178,6 +179,13 @@ function applySynergyEffect(
         color: effect.color,
         radius: effect.radius,
         weaponType: robot.weaponType,
+      });
+      spawnMuzzleFlashVisual({
+        shooter: robot,
+        particles,
+        weaponType: robot.weaponType,
+        angle: targetAngle,
+        power: 1.45,
       });
 
       return {

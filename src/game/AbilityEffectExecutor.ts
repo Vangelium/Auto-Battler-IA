@@ -5,6 +5,7 @@ import { spawnAreaControlVisual } from './AreaControlVisualFeedback';
 import { CombatFeedback } from './CombatFeedback';
 import { CLIMB_JUMP_DISTANCE } from './CombatMotionTuning';
 import { spawnMobilityBurstVisual } from './MobilityVisualFeedback';
+import { spawnMuzzleFlashVisual } from './OffensiveVisualFeedback';
 import { spawnRepairPulseVisual } from './RepairVisualFeedback';
 import type { CombatEventInput } from './CombatEventBus';
 
@@ -472,6 +473,13 @@ export class AbilityEffectExecutor {
       weaponType: 'gauss',
       pierces: 1,
     });
+    spawnMuzzleFlashVisual({
+      shooter: caster,
+      particles,
+      weaponType: 'gauss',
+      angle: targetAngle,
+      power: 1.45,
+    });
 
     CombatFeedback.glyph(particles, caster, 'RAFAGA CINETICA', theme.accent);
     CombatFeedback.beam(
@@ -517,6 +525,13 @@ export class AbilityEffectExecutor {
       color: theme.color,
       radius: 10,
       weaponType: 'plasma',
+    });
+    spawnMuzzleFlashVisual({
+      shooter: caster,
+      particles,
+      weaponType: 'plasma',
+      angle: targetAngle,
+      power: 1.65,
     });
 
     CombatFeedback.ring(particles, caster, theme.color, 120, 3, 0.03);

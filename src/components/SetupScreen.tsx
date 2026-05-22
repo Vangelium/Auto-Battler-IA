@@ -17,6 +17,7 @@ import IncubatorArena from './IncubatorArena';
 import PartsSelectorModal from './PartsSelectorModal';
 import { PARTS_DB } from '../data/partsData';
 import { applyPartsToConfig, normalizePartId } from '../utils/buildRobot';
+import { cycleWeaponTarjet, getWeaponReadout } from '../game/WeaponTarjetEngine';
 import {
   DeploymentSlotId,
   normalizeDeploymentSlots,
@@ -487,6 +488,32 @@ export default function SetupScreen({
         }
       : null,
   ].filter((item): item is { key: string; title: string; body: string } => Boolean(item));
+  const selectedWeaponPreview = selectedRobot
+    ? applyPartsToConfig({
+        ...selectedRobot,
+        parts: {
+          ...selectedRobot.parts,
+          system: build?.parts.sistema || selectedRobot.parts?.system,
+          weapon: build?.parts.arma || selectedRobot.parts?.weapon,
+          movement: build?.parts.movimiento || selectedRobot.parts?.movement,
+        },
+      })
+    : null;
+  const selectedWeaponReadout = selectedWeaponPreview ? getWeaponReadout(selectedWeaponPreview) : null;
+  const handleCycleWeaponTarjet = (slotIndex: number) => {
+    if (!selectedRobot || !selectedWeaponPreview) return;
+
+    const nextLoadout = cycleWeaponTarjet(selectedWeaponPreview, slotIndex);
+    const updated = applyPartsToConfig({
+      ...selectedWeaponPreview,
+      weaponFrame: nextLoadout.weaponFrame,
+      weaponTarjets: nextLoadout.weaponTarjets,
+    });
+
+    onUpdateCustomConfig(updated);
+    setBuild(null);
+    setActiveViveroPanel('unit');
+  };
   const selectedObservation = selectedRobot ? getUnitObservation(selectedRobot, selectedIdentity) : '';
   const selectedSoulId = selectedRobot?.soulId || 'S-pendiente';
   const selectedLineageId = selectedRobot?.lineageId || 'L-pendiente';
@@ -1021,6 +1048,68 @@ export default function SetupScreen({
                             )}
                           </div>
                         )}
+
+                        <div className="border border-amber-400/20 bg-amber-500/5 p-3">
+                          <div className="flex items-start justify-between gap-3">
+                            <div className="min-w-0">
+                              <div className="flex items-center gap-2 text-[9px] font-black uppercase tracking-[0.2em] text-amber-300">
+                                <Crosshair size={13} />
+                                Matriz de Arma
+                              </div>
+                              <div className="mt-1 truncate text-sm font-black uppercase text-white">
+                                {selectedWeaponReadout?.frameName || 'Frame no sincronizado'}
+                              </div>
+                            </div>
+                            <div className="shrink-0 border border-amber-300/20 bg-black/35 px-2 py-1 text-[10px] font-black uppercase text-amber-200">
+                              {selectedWeaponReadout ? `${selectedWeaponReadout.usedSlots}/${selectedWeaponReadout.tarjetSlots}` : '0/0'} slots
+                            </div>
+                          </div>
+
+                          <div className="mt-3 grid gap-2 sm:grid-cols-2">
+                            {selectedWeaponReadout && selectedWeaponReadout.tarjets.length > 0 ? (
+                              selectedWeaponReadout.tarjets.map((tarjet, index) => (
+                                <div key={`${tarjet.id}-${index}`} className="border border-white/10 bg-slate-950/55 p-2">
+                                  <div className="flex items-center justify-between gap-2">
+                                    <span className="truncate text-[10px] font-black uppercase text-amber-100">
+                                      S{index + 1} / {tarjet.name}
+                                    </span>
+                                    <span className="shrink-0 text-[8px] font-mono uppercase text-slate-500">
+                                      {tarjet.kind}
+                                    </span>
+                                  </div>
+                                  <div className="mt-1 line-clamp-2 text-[10px] font-mono leading-snug text-slate-400">
+                                    {tarjet.description}
+                                  </div>
+                                  <button
+                                    type="button"
+                                    onClick={() => handleCycleWeaponTarjet(index)}
+                                    className="mt-2 w-full border border-amber-300/25 bg-amber-300/10 px-2 py-1.5 text-[9px] font-black uppercase tracking-[0.16em] text-amber-100 transition hover:border-amber-200 hover:bg-amber-300/20"
+                                  >
+                                    Rotar Tarjet
+                                  </button>
+                                </div>
+                              ))
+                            ) : (
+                              <div className="border border-white/10 bg-slate-950/55 p-2 text-[10px] font-mono uppercase text-slate-500">
+                                Sin Tarjets activos.
+                              </div>
+                            )}
+                          </div>
+
+                          <div className="mt-3 border border-cyan-400/10 bg-cyan-500/5 p-2">
+                            <div className="flex items-center gap-2 text-[9px] font-black uppercase tracking-[0.18em] text-cyan-300/80">
+                              <Layers size={12} />
+                              Doctrina de Uso
+                            </div>
+                            <div className="mt-2 flex flex-wrap gap-2">
+                              {(selectedWeaponReadout?.doctrineLabels || ['Lejos: precision', 'Presion: cadencia', 'Enjambre: saturacion']).map(label => (
+                                <span key={label} className="border border-cyan-300/10 bg-black/40 px-2 py-1 text-[9px] font-mono uppercase text-cyan-100/75">
+                                  {label}
+                                </span>
+                              ))}
+                            </div>
+                          </div>
+                        </div>
 
                         <div className={`border p-3 transition ${
                           isSuturePrepared

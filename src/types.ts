@@ -130,6 +130,50 @@ export interface ChipDefinition {
   unlocksAction?: LogicAction;
 }
 
+export type FirePatternMode = 'single' | 'burst' | 'stream';
+export type FireLaneCount = 1 | 2 | 3 | 6 | 9;
+
+export interface FirePatternConfig {
+  mode: FirePatternMode;
+  burstCount?: number;
+  lanes?: FireLaneCount;
+  laneSpacing?: number;
+  cadenceFrames?: number;
+  damageScale?: number;
+  damageMultiplier?: number;
+  projectileRadiusScale?: number;
+  spread?: number;
+}
+
+export type WeaponTarjetId = string;
+export type WeaponTarjetKind = 'payload' | 'pattern' | 'trajectory' | 'melee' | 'shield';
+
+export interface WeaponTarjetModifier {
+  mode?: FirePatternMode;
+  burstCount?: number;
+  lanes?: FireLaneCount;
+  laneSpacing?: number;
+  cadenceFrames?: number;
+  damageMultiplier?: number;
+  projectileRadiusScale?: number;
+  spread?: number;
+}
+
+export interface WeaponTarjetDefinition {
+  id: WeaponTarjetId;
+  name: string;
+  kind: WeaponTarjetKind;
+  description: string;
+  firePatternModifier?: WeaponTarjetModifier;
+  tags?: string[];
+}
+
+export interface WeaponFrameConfig {
+  frameId: string;
+  tarjetSlots: number;
+  installedTarjets: WeaponTarjetId[];
+}
+
 export interface RobotConfig {
   id: string;
   classId: string;
@@ -149,6 +193,9 @@ export interface RobotConfig {
   cost?: number; // Used for refunds when dismantling
   chassisType?: 'light' | 'standard' | 'heavy';
   weaponType?: 'blaster' | 'plasma' | 'gauss';
+  firePattern?: FirePatternConfig;
+  weaponFrame?: WeaponFrameConfig;
+  weaponTarjets?: WeaponTarjetId[];
   locomotionType?: 'tracks' | 'thrusters' | 'bipedal';
   team?: string;
   logicChains?: LogicChain[];
