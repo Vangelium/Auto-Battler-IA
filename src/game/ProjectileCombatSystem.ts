@@ -12,6 +12,8 @@ import {
   spawnProjectileImpactVisual,
   spawnProjectileTrailVisual,
 } from './OffensiveVisualFeedback';
+import { absorbWithNanoShieldTarjet } from './NanoShieldTarjetEngine';
+import { projectileIntersectsTarget } from './ProjectileAimTuning';
 
 interface ProjectileCombatContext {
   canvasWidth: number;
@@ -458,6 +460,8 @@ export class ProjectileCombatSystem {
     projectiles.forEach(projectile => {
       if (!projectile.active) return;
 
+      const previousX = projectile.x;
+      const previousY = projectile.y;
       projectile.x += projectile.vx;
       projectile.y += projectile.vy;
 
@@ -498,11 +502,7 @@ export class ProjectileCombatSystem {
           if (owner.team && target.team && owner.team === target.team) continue;
           if (projectile.piercedIds?.includes(target.id)) continue;
 
-          const dx = projectile.x - target.x;
-          const dy = projectile.y - target.y;
-          const dist = Math.sqrt(dx * dx + dy * dy);
-
-          if (dist >= target.radius) continue;
+          if (!projectileIntersectsTarget(projectile, target, previousX, previousY)) continue;
 
           if (target.isInvulnerable) {
             projectile.vx *= -1;
@@ -528,6 +528,29 @@ export class ProjectileCombatSystem {
 
           let finalDamage = shareHiveDamage(owner, target, activeUnits, particles, addFloatingText, projectile.damage);
           finalDamage = applyOrganDamageReduction(target, finalDamage, particles, addFloatingText);
+          const nanoShieldResult = absorbWithNanoShieldTarjet(target, finalDamage);
+          if (nanoShieldResult.absorbedDamage > 0) {
+            spawnShieldAbsorbVisual({
+              target,
+              particles,
+              shieldKind: 'nano',
+              absorbedDamage: nanoShieldResult.absorbedDamage,
+              impactX: projectile.x,
+              impactY: projectile.y,
+            });
+            if (nanoShieldResult.broken) {
+              spawnShieldBreakVisual({
+                target,
+                particles,
+                shieldKind: 'nano',
+                impactX: projectile.x,
+                impactY: projectile.y,
+              });
+            }
+          }
+          finalDamage = nanoShieldResult.remainingDamage;
+          if (finalDamage <= 0) break;
+
           finalDamage = absorbWithPhaseBarrier(target, finalDamage, projectile, particles, addFloatingText);
           if (finalDamage <= 0) break;
 

@@ -1,5 +1,6 @@
-import { AIContext, LogicChain, AdaptiveWeights, DecisionLog, ConfidenceMetrics, BaseAbility, AbilityContextSnapshot } from '../types';
+import { AIContext, LogicChain, AdaptiveWeights, DecisionLog, ConfidenceMetrics, BaseAbility, AbilityContextSnapshot, RobotState } from '../types';
 import { getAbilityPoolForLoadout } from './AbilityPool';
+import { planAbilityDoctrineAction, type PendingDoctrineSignal } from './AbilityDoctrinePlanner';
 
 interface ActionCandidate {
   chain?: LogicChain;
@@ -7,6 +8,8 @@ interface ActionCandidate {
   score: number;
   confidence: number;
   isAutonomous: boolean;
+  /** Señal doctrinal pendiente — solo presente cuando la habilidad viene del planner. */
+  pendingDoctrineSignal?: PendingDoctrineSignal;
 }
 
 export class AdaptiveDecider {
@@ -110,8 +113,9 @@ export class AdaptiveDecider {
     isEnemyVisible: boolean,
     availableChains: LogicChain[], 
     isAutonomousMode: boolean,
-    robotAbilities?: string[]   // IDs de habilidades desbloqueadas por piezas
-  ): { chain?: LogicChain, ability?: BaseAbility } | null {
+    robotAbilities?: string[],   // IDs de habilidades desbloqueadas por piezas
+    robot?: RobotState,
+  ): { chain?: LogicChain; ability?: BaseAbility; pendingDoctrineSignal?: PendingDoctrineSignal } | null {
     const candidates: ActionCandidate[] = [];
 
     // Evaluate Legacy Chains
@@ -146,6 +150,25 @@ export class AdaptiveDecider {
     // Si robotAbilities no está definido (robot sin piezas), usar todas las habilidades base.
     const abilityPool = getAbilityPoolForLoadout(robotAbilities);
 
+    if (robot) {
+      const doctrinePlan = planAbilityDoctrineAction({
+        robot,
+        abilityPool,
+        abilityContext,
+        cooldowns,
+      });
+
+      if (doctrinePlan) {
+        candidates.push({
+          ability: doctrinePlan.ability,
+          score: 1.1 + doctrinePlan.confidence * 0.3,
+          confidence: doctrinePlan.confidence,
+          isAutonomous: true,
+          pendingDoctrineSignal: doctrinePlan.pendingSignal,
+        });
+      }
+    }
+
     for (const ability of abilityPool) {
       if (cooldowns[ability.id] && cooldowns[ability.id] > 0) continue; // On cooldown
       if (abilityContext.ovrPercent * 100 < ability.ovrCost) continue; // Not enough OVR
@@ -179,7 +202,7 @@ export class AdaptiveDecider {
     });
 
     if (bestCandidate.ability) {
-       return { ability: bestCandidate.ability };
+       return { ability: bestCandidate.ability, pendingDoctrineSignal: bestCandidate.pendingDoctrineSignal };
     }
     return { chain: bestCandidate.chain };
   }

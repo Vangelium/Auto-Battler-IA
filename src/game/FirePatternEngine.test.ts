@@ -103,7 +103,62 @@ describe('FirePatternEngine', () => {
 
     assert.equal(pattern.mode, 'stream');
     assert.equal(shots.length, 6);
-    assert.deepEqual(shots.map(shot => shot.delayFrames), [0, 2, 4, 6, 8, 10]);
+    assert.deepEqual(shots.map(shot => shot.delayFrames), [0, 2, 4, 11, 13, 15]);
+  });
+
+  it('groups fast stream fire into finite packets instead of a flat line', () => {
+    const shooter = makeShooter({
+      firePattern: {
+        mode: 'stream',
+        burstCount: 8,
+        lanes: 1,
+        cadenceFrames: 2,
+        spread: 0.03,
+      },
+    });
+
+    const shots = buildFirePatternShots({
+      shooter,
+      pattern: resolveFirePattern(shooter),
+      angle: 0,
+      speed: 10,
+      damage: 32,
+      color: '#22d3ee',
+      radius: 4,
+      life: 100,
+      pierces: 0,
+    });
+
+    assert.equal(shots.length, 8);
+    assert.deepEqual(shots.map(shot => shot.delayFrames), [0, 2, 4, 11, 13, 15, 22, 24]);
+    assert.equal(shots.reduce((total, shot) => total + shot.damage, 0), 32);
+  });
+
+  it('adds deterministic muzzle drift to fast stream fire so it reads as recoil', () => {
+    const shooter = makeShooter({
+      firePattern: {
+        mode: 'stream',
+        burstCount: 6,
+        lanes: 1,
+        cadenceFrames: 2,
+        spread: 0.025,
+      },
+    });
+
+    const shots = buildFirePatternShots({
+      shooter,
+      pattern: resolveFirePattern(shooter),
+      angle: 0,
+      speed: 10,
+      damage: 30,
+      color: '#22d3ee',
+      radius: 4,
+      life: 100,
+      pierces: 0,
+    });
+
+    const uniqueYOrigins = new Set(shots.map(shot => shot.y));
+    assert.ok(uniqueYOrigins.size > 2);
   });
 
   it('builds centered parallel lanes for multi-line weapons', () => {

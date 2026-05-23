@@ -5,6 +5,7 @@ export type OffensiveVisualFamily = 'blaster' | 'plasma' | 'gauss' | 'kinetic' |
 
 export interface ProjectileVisualProfile {
   family: OffensiveVisualFamily;
+  geometry: 'tri_shard' | 'tri_beam' | 'tri_cluster' | 'tri_merkaba' | 'tri_spear';
   color: string;
   accent: string;
   coreRadius: number;
@@ -67,6 +68,7 @@ export function getProjectileVisualProfile(projectile: Projectile): ProjectileVi
     case 'plasma':
       return {
         family,
+        geometry: 'tri_merkaba',
         ...palette,
         coreRadius: Math.max(5, radius * 1.35),
         length: Math.max(18, radius * 3.2),
@@ -77,6 +79,7 @@ export function getProjectileVisualProfile(projectile: Projectile): ProjectileVi
     case 'gauss':
       return {
         family,
+        geometry: 'tri_spear',
         ...palette,
         coreRadius: Math.max(2, radius * 0.7),
         length: Math.max(34, radius * 8.5),
@@ -87,6 +90,7 @@ export function getProjectileVisualProfile(projectile: Projectile): ProjectileVi
     case 'kinetic':
       return {
         family,
+        geometry: 'tri_beam',
         ...palette,
         coreRadius: Math.max(5, radius),
         length: Math.max(42, radius * 8),
@@ -97,6 +101,7 @@ export function getProjectileVisualProfile(projectile: Projectile): ProjectileVi
     case 'nova':
       return {
         family,
+        geometry: 'tri_cluster',
         ...palette,
         coreRadius: Math.max(11, radius * 1.2),
         length: Math.max(28, radius * 4.5),
@@ -107,6 +112,7 @@ export function getProjectileVisualProfile(projectile: Projectile): ProjectileVi
     default:
       return {
         family,
+        geometry: 'tri_shard',
         ...palette,
         coreRadius: Math.max(3, radius),
         length: Math.max(20, radius * 5),

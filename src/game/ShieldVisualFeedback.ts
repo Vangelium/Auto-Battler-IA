@@ -1,7 +1,7 @@
 import { GlobalRNG } from '../shared/deterministicRNG';
 import type { Particle, RobotState } from '../types';
 
-export type ShieldVisualKind = 'phase' | 'stasis';
+export type ShieldVisualKind = 'phase' | 'stasis' | 'nano';
 
 interface ShieldVisualArgs {
   target: RobotState;
@@ -16,14 +16,17 @@ interface ShieldAbsorbVisualArgs extends ShieldVisualArgs {
 }
 
 function getShieldColor(kind: ShieldVisualKind): string {
+  if (kind === 'nano') return '#2dd4bf';
   return kind === 'phase' ? '#818cf8' : '#22d3ee';
 }
 
 function getShieldAccent(kind: ShieldVisualKind): string {
+  if (kind === 'nano') return '#ccfbf1';
   return kind === 'phase' ? '#c4b5fd' : '#a5f3fc';
 }
 
 function getShieldSurfaceRadius(target: RobotState, kind: ShieldVisualKind): number {
+  if (kind === 'nano') return target.radius * 1.48;
   return target.radius * (kind === 'phase' ? 1.88 : 1.72);
 }
 

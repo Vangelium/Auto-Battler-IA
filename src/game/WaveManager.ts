@@ -1,5 +1,6 @@
 import { getBiomeForWave } from '../constants';
 import { WaveConfig, EnemyInstance, RobotState } from '../types';
+import { buildCompactWaveTuning, scaleEnemyForCompactWave } from './EnemyWaveTuning';
 
 const NEXT_WAVE_DELAY_MS = 7000;
 
@@ -48,7 +49,7 @@ export class WaveManager {
     this.downtimeStartTime = 0;
 
     // Spawn inicial
-    const initialBatch = Math.min(5, this.currentConfig.enemyCount);
+    const initialBatch = Math.min(this.currentConfig.spawnBatchSize ?? 2, this.currentConfig.enemyCount);
     this.spawnEnemyBatch(initialBatch);
 
     // Loop de spawns continuos
@@ -72,19 +73,22 @@ export class WaveManager {
   private generateWaveConfig(wave: number, downtimeS: number = 0): WaveConfig {
     const biome = getBiomeForWave(wave);
     // Mutación enemiga por tomarse mucho tiempo
-    const timePenaltyMult = Math.min(2.0, 1.0 + (downtimeS / 60) * 0.5); 
-    const baseEnemies = 8;
+    const timePenaltyMult = Math.min(2.0, 1.0 + (downtimeS / 60) * 0.5);
+    const tuning = buildCompactWaveTuning(wave, downtimeS);
     const isBossWave = wave % 5 === 0;
-    const enemyCount = isBossWave ? 1 : Math.min(80, Math.floor(baseEnemies * Math.pow(1.13, wave - 1) * (1 + downtimeS / 120)));
-    const spawnInterval = Math.max(0.12, (1.65 - wave * 0.045) / timePenaltyMult);
 
     return {
       waveNumber: wave,
-      enemyCount,
-      spawnInterval,
-      bossChance: isBossWave ? 1.0 : 0.1,
+      enemyCount: tuning.enemyCount,
+      spawnInterval: tuning.spawnInterval,
+      bossChance: isBossWave ? 1.0 : 0.08,
       biomeId: biome.id,
-      hpMultiplier: timePenaltyMult
+      hpMultiplier: timePenaltyMult,
+      spawnBatchSize: tuning.spawnBatchSize,
+      threatMultiplier: tuning.threatMultiplier,
+      damageMultiplier: tuning.damageMultiplier,
+      cooldownMultiplier: tuning.cooldownMultiplier,
+      speedMultiplier: tuning.speedMultiplier,
     };
   }
 
@@ -100,7 +104,7 @@ export class WaveManager {
         const activeRobots = this.getRobots().filter(r => r.state === 'ACTIVE');
         if (activeRobots.length === 0) return; 
 
-        const batch = Math.min(4, remaining);
+        const batch = Math.min(this.currentConfig.spawnBatchSize ?? 2, remaining);
         this.spawnEnemyBatch(batch);
       }
     }, this.currentConfig.spawnInterval * 1000);
@@ -148,25 +152,41 @@ export class WaveManager {
                    family === 'necromancer' ? 70 :
                    family === 'replicator' ? 60 :
                    family === 'colossus' ? 180 : 34;
+    const baseSpeed = 1.5 * biome.enemyModifiers.speedMultiplier * (
+      family === 'scavenger' ? 1.8 :
+      family === 'brawler' ? 1.35 :
+      family === 'parasite' ? 1.15 :
+      family === 'summoner' ? 0.82 :
+      family === 'necromancer' ? 0.72 :
+      family === 'colossus' ? 0.6 : 1
+    );
+    const compactScale = scaleEnemyForCompactWave({
+      baseHp: baseHP * biome.enemyModifiers.hpMultiplier * timePenalty,
+      baseSpeed,
+      baseDamage: 1,
+      baseCooldown: 60,
+      tuning: {
+        threatMultiplier: this.currentConfig?.threatMultiplier ?? 1,
+        damageMultiplier: this.currentConfig?.damageMultiplier ?? 1,
+        cooldownMultiplier: this.currentConfig?.cooldownMultiplier ?? 1,
+        speedMultiplier: this.currentConfig?.speedMultiplier ?? 1,
+      },
+    });
 
     return {
       id: Math.random().toString(36).substr(2, 9),
       type: family,
-      hp: baseHP * biome.enemyModifiers.hpMultiplier * timePenalty,
-      maxHp: baseHP * biome.enemyModifiers.hpMultiplier * timePenalty,
+      hp: compactScale.hp,
+      maxHp: compactScale.hp,
       position: { 
         x: spawnX,
         y: spawnY,
       },
-      speed: 1.5 * biome.enemyModifiers.speedMultiplier * (
-        family === 'scavenger' ? 1.8 :
-        family === 'brawler' ? 1.35 :
-        family === 'parasite' ? 1.15 :
-        family === 'summoner' ? 0.82 :
-        family === 'necromancer' ? 0.72 :
-        family === 'colossus' ? 0.6 : 1
-      ),
+      speed: compactScale.speed,
       isBoss,
+      damageMultiplier: this.currentConfig?.damageMultiplier ?? 1,
+      cooldownMultiplier: this.currentConfig?.cooldownMultiplier ?? 1,
+      threatMultiplier: this.currentConfig?.threatMultiplier ?? 1,
     };
   }
 

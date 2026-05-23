@@ -62,6 +62,17 @@ describe('OffensiveVisualFeedback', () => {
     assert.ok(gauss.length > plasma.length);
   });
 
+  it('uses fractal projectile geometry instead of circular bullets', () => {
+    const blaster = getProjectileVisualProfile(makeProjectile({ weaponType: 'blaster' }));
+    const plasma = getProjectileVisualProfile(makeProjectile({ weaponType: 'plasma' }));
+    const gauss = getProjectileVisualProfile(makeProjectile({ weaponType: 'gauss' }));
+
+    assert.equal(blaster.geometry.includes('tri'), true);
+    assert.equal(plasma.geometry.includes('tri'), true);
+    assert.equal(gauss.geometry.includes('tri'), true);
+    assert.notEqual(plasma.geometry, 'circle');
+  });
+
   it('spawns muzzle flash without readable debug labels', () => {
     const particles: Particle[] = [];
 

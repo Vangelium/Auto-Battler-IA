@@ -64,6 +64,49 @@ function resolveBurstCount(pattern: FirePatternConfig): number {
   return Math.max(1, Math.min(9, Math.round(pattern.burstCount ?? 1)));
 }
 
+interface CadenceProfile {
+  cadenceFrames: number;
+  packetSize: number;
+  packetPauseFrames: number;
+  muzzleDrift: number;
+}
+
+function resolveCadenceProfile(pattern: FirePatternConfig): CadenceProfile {
+  const cadenceFrames = Math.max(0, Math.round(pattern.cadenceFrames ?? (pattern.mode === 'stream' ? 2 : 0)));
+
+  if (pattern.mode !== 'stream') {
+    return {
+      cadenceFrames,
+      packetSize: 1,
+      packetPauseFrames: 0,
+      muzzleDrift: 0,
+    };
+  }
+
+  const streamCadence = Math.max(1, cadenceFrames);
+  const packetSize = streamCadence <= 2 ? 3 : streamCadence <= 4 ? 2 : 1;
+  const packetPauseFrames = streamCadence <= 2 ? 5 : streamCadence <= 4 ? 3 : 0;
+
+  return {
+    cadenceFrames: streamCadence,
+    packetSize,
+    packetPauseFrames,
+    muzzleDrift: 1.35,
+  };
+}
+
+function resolveDelayFrames(burstIndex: number, cadence: CadenceProfile): number {
+  const packetBreaks = Math.floor(burstIndex / cadence.packetSize);
+  return burstIndex * cadence.cadenceFrames + packetBreaks * cadence.packetPauseFrames;
+}
+
+function resolveStreamRecoil(pattern: FirePatternConfig, burstIndex: number): number {
+  if (pattern.mode !== 'stream') return 0;
+  const recoilWave = Math.sin((burstIndex + 1) * 1.618);
+  const recoilStrength = Math.max(0.009, (pattern.spread ?? 0.012) * 0.62);
+  return recoilWave * recoilStrength;
+}
+
 export function resolveFirePattern(shooter: RobotState, context?: WeaponDoctrineContext): FirePatternConfig {
   const weaponPattern = context
     ? resolveWeaponFirePatternForContext(shooter, context)
@@ -89,7 +132,7 @@ export function buildFirePatternShots(input: FirePatternShotInput): FirePatternS
   const { shooter, pattern, angle, speed, damage, color, radius, life, pierces } = input;
   const lanes = clampLaneCount(pattern.lanes);
   const burstCount = resolveBurstCount(pattern);
-  const cadenceFrames = Math.max(0, Math.round(pattern.cadenceFrames ?? (pattern.mode === 'stream' ? 2 : 0)));
+  const cadence = resolveCadenceProfile(pattern);
   const laneSpacing = Math.max(0, pattern.laneSpacing ?? (lanes > 1 ? 7 : 0));
   const spread = pattern.spread ?? 0;
   const totalProjectiles = Math.max(1, lanes * burstCount);
@@ -102,11 +145,17 @@ export function buildFirePatternShots(input: FirePatternShotInput): FirePatternS
   for (let burstIndex = 0; burstIndex < burstCount; burstIndex++) {
     for (let laneIndex = 0; laneIndex < lanes; laneIndex++) {
       const laneOffset = (laneIndex - (lanes - 1) / 2) * laneSpacing;
-      const burstSpread = burstCount > 1 ? (burstIndex - (burstCount - 1) / 2) * spread : 0;
+      const burstSpread = pattern.mode === 'stream'
+        ? resolveStreamRecoil(pattern, burstIndex)
+        : burstCount > 1 ? (burstIndex - (burstCount - 1) / 2) * spread : 0;
       const laneSpread = lanes > 1 ? (laneIndex - (lanes - 1) / 2) * spread * 0.55 : 0;
       const shotAngle = angle + burstSpread + laneSpread;
-      const originX = shooter.x + Math.cos(angle) * shooter.radius + Math.cos(perpendicularAngle) * laneOffset;
-      const originY = shooter.y + Math.sin(angle) * shooter.radius + Math.sin(perpendicularAngle) * laneOffset;
+      const streamDrift = pattern.mode === 'stream'
+        ? Math.sin((burstIndex + 1) * 2.399963) * cadence.muzzleDrift
+        : 0;
+      const totalLaneOffset = laneOffset + streamDrift;
+      const originX = shooter.x + Math.cos(angle) * shooter.radius + Math.cos(perpendicularAngle) * totalLaneOffset;
+      const originY = shooter.y + Math.sin(angle) * shooter.radius + Math.sin(perpendicularAngle) * totalLaneOffset;
 
       shots.push({
         x: Number(originX.toFixed(4)),
@@ -119,7 +168,7 @@ export function buildFirePatternShots(input: FirePatternShotInput): FirePatternS
         life,
         weaponType: shooter.weaponType,
         pierces: pierces || undefined,
-        delayFrames: burstIndex * cadenceFrames,
+        delayFrames: resolveDelayFrames(burstIndex, cadence),
         laneIndex,
         burstIndex,
       });

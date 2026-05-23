@@ -196,6 +196,7 @@ export interface RobotConfig {
   firePattern?: FirePatternConfig;
   weaponFrame?: WeaponFrameConfig;
   weaponTarjets?: WeaponTarjetId[];
+  proceduralProfile?: ProceduralProfileId;
   locomotionType?: 'tracks' | 'thrusters' | 'bipedal';
   team?: string;
   logicChains?: LogicChain[];
@@ -246,6 +247,15 @@ export interface ComboExecutionState {
   stepTimer: number;
   isFinished: boolean;
   isFailed: boolean;
+}
+
+export interface AbilityDoctrineIntent {
+  synergyId: string;
+  synergyName: string;
+  setupAbilityId: string;
+  triggerAbilityIds: string[];
+  startedAt: number;
+  expiresAt: number;
 }
 
 export type ActionStep = {
@@ -478,6 +488,7 @@ export interface RobotState extends RobotConfig {
   angle: number;
   currentHealth: number;
   currentCooldown: number;
+  proceduralBody?: ProceduralBodyState;
   // Respawn Mechanics
   state: RobotStateEnum;
   respawnTimer?: number;
@@ -540,6 +551,7 @@ export interface RobotState extends RobotConfig {
   combos?: ComboDefinition[];
   activeAbilityId?: string | null;
   abilityCooldowns?: Record<string, number>;
+  abilityDoctrineIntent?: AbilityDoctrineIntent;
   
   // Tactical Emergence
   battleStats?: BattleUnitStats;
@@ -742,6 +754,9 @@ export interface EnemyInstance {
   position: { x: number, y: number };
   speed: number;
   isBoss: boolean;
+  damageMultiplier?: number;
+  cooldownMultiplier?: number;
+  threatMultiplier?: number;
 }
 
 export interface WaveConfig {
@@ -751,4 +766,42 @@ export interface WaveConfig {
   bossChance: number;
   biomeId: string;
   hpMultiplier?: number;
+  spawnBatchSize?: number;
+  threatMultiplier?: number;
+  damageMultiplier?: number;
+  cooldownMultiplier?: number;
+  speedMultiplier?: number;
+}
+
+export type ProceduralProfileId =
+  | 'rigid_tank'
+  | 'agile_serpent'
+  | 'hover_medic'
+  | 'swarm_overlord'
+  | 'sniper_stabilizer'
+  | 'control_antenna';
+
+export interface ProceduralNode {
+  x: number;
+  y: number;
+  prevX: number;
+  prevY: number;
+  radius: number;
+  angle: number;
+}
+
+export interface OrbitingNodeConfig {
+  angle: number;
+  radius: number;
+  speed: number;
+  size: number;
+}
+
+export interface ProceduralBodyState {
+  profile: ProceduralProfileId;
+  segments: ProceduralNode[];
+  orbitingNodes?: OrbitingNodeConfig[];
+  hoverOffset: number;
+  age: number;
+  lastDamageFlash?: number;
 }
