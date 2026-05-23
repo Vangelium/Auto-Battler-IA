@@ -1,6 +1,7 @@
 import { ABILITY_SYNERGIES, DEFAULT_SYNERGY_WINDOW_MS } from '../data/abilitySynergies';
 import type { AbilitySynergyDefinition } from '../data/abilitySynergies';
 import type { AbilityContextSnapshot, BaseAbility, RobotState } from '../types';
+import { DoctrineEventBus } from '../game/DoctrineEventBus';
 
 export type AbilityDoctrinePhase = 'prepare' | 'finish';
 
@@ -24,6 +25,8 @@ export interface AbilityDoctrinePlanInput {
   abilityContext: AbilityContextSnapshot;
   cooldowns: Record<string, number>;
   now?: number;
+  /** Si true, los eventos doctrinales se reenvían al battle log técnico. */
+  debug?: boolean;
 }
 
 export interface AbilityDoctrinePlan {
@@ -46,6 +49,18 @@ export function confirmDoctrineSignal(
 ): void {
   (robot as RobotState & { __lastAbilityDoctrineSignal?: PendingDoctrineSignal })
     .__lastAbilityDoctrineSignal = signal;
+
+  // Telemetría: setup o remate confirmado por Arena.
+  DoctrineEventBus.emit({
+    kind: signal.phase === 'finish' ? 'finisher_executed' : 'setup_executed',
+    robotId: robot.id,
+    robotName: robot.name,
+    now: signal.at,
+    abilityId: signal.abilityId,
+    synergyId: signal.synergyId,
+    phase: signal.phase === 'finish' ? 'finish' : 'prepare',
+    reason: signal.doctrineLabel,
+  });
 }
 
 // ─── Helpers internos ─────────────────────────────────────────────────────────
@@ -122,9 +137,19 @@ export function planAbilityDoctrineAction(
 ): AbilityDoctrinePlan | null {
   const { robot, abilityPool, abilityContext, cooldowns } = input;
   const now = input.now ?? Date.now();
+  const debug = input.debug ?? false;
 
   // ── Expirar ventana vencida ──────────────────────────────────────────────
   if (robot.abilityDoctrineIntent && robot.abilityDoctrineIntent.expiresAt <= now) {
+    DoctrineEventBus.emit({
+      kind: 'intent_expired',
+      robotId: robot.id,
+      robotName: robot.name,
+      now,
+      synergyId: robot.abilityDoctrineIntent.synergyId,
+      phase: 'expired',
+      reason: `Ventana de ${robot.abilityDoctrineIntent.synergyName} venció sin remate`,
+    }, debug);
     robot.abilityDoctrineIntent = undefined;
   }
 
@@ -147,10 +172,18 @@ export function planAbilityDoctrineAction(
       return { ...base, pendingSignal: buildPendingSignal(base, now) };
     }
 
-    // Bug 1 fix — Finisher bloqueado: evaluar si replanificar con otra ruta.
-    // Solo se replantea si existe una sinergia diferente completamente viable
-    // (setup + finisher disponibles, score suficiente).
-    // Esto evita que el planner quede muerto esperando un finisher en cooldown.
+    // Finisher bloqueado — emitir telemetría.
+    DoctrineEventBus.emit({
+      kind: 'finisher_blocked',
+      robotId: robot.id,
+      robotName: robot.name,
+      now,
+      synergyId: intent.synergyId,
+      phase: 'blocked',
+      reason: `Finisher de ${intent.synergyName} en cooldown o sin OVR`,
+    }, debug);
+
+    // Bug 1 fix — evaluar si replanificar con otra ruta viable.
     const replanCandidate = ABILITY_SYNERGIES
       .filter(s => s.id !== intent.synergyId)
       .map(synergy => {
@@ -165,7 +198,6 @@ export function planAbilityDoctrineAction(
       .sort((a, b) => b.score - a.score)[0] ?? null;
 
     if (replanCandidate) {
-      // Reemplazar intent con la nueva ruta viable.
       const windowMs = replanCandidate.synergy.windowMs ?? DEFAULT_SYNERGY_WINDOW_MS;
       robot.abilityDoctrineIntent = {
         synergyId: replanCandidate.synergy.id,
@@ -175,6 +207,18 @@ export function planAbilityDoctrineAction(
         startedAt: now,
         expiresAt: now + windowMs,
       };
+
+      DoctrineEventBus.emit({
+        kind: 'intent_replaced',
+        robotId: robot.id,
+        robotName: robot.name,
+        now,
+        abilityId: replanCandidate.setup.id,
+        synergyId: replanCandidate.synergy.id,
+        phase: 'prepare',
+        reason: `Replanificado a ${replanCandidate.synergy.name} (finisher anterior bloqueado)`,
+      }, debug);
+
       const base = {
         ability: replanCandidate.setup,
         phase: 'prepare' as AbilityDoctrinePhase,
@@ -186,8 +230,7 @@ export function planAbilityDoctrineAction(
       return { ...base, pendingSignal: buildPendingSignal(base, now) };
     }
 
-    // Finisher bloqueado y sin ruta alternativa: mantener la ventana activa,
-    // no devolver plan (evitar spam de setup en cada tick).
+    // Sin alternativa: mantener ventana activa, no spamear setup.
     return null;
   }
 
@@ -205,7 +248,19 @@ export function planAbilityDoctrineAction(
     .sort((a, b) => b.score - a.score);
 
   const best = candidates[0];
-  if (!best || best.score < 0.32) return null;
+
+  if (!best || best.score < 0.32) {
+    DoctrineEventBus.emit({
+      kind: 'no_viable_synergy',
+      robotId: robot.id,
+      robotName: robot.name,
+      now,
+      reason: best
+        ? `Score insuficiente (${best.score.toFixed(2)} < 0.32) para ${best.synergy.name}`
+        : 'Sin sinergias disponibles en el pool actual',
+    }, debug);
+    return null;
+  }
 
   const windowMs = best.synergy.windowMs ?? DEFAULT_SYNERGY_WINDOW_MS;
   robot.abilityDoctrineIntent = {
@@ -216,6 +271,17 @@ export function planAbilityDoctrineAction(
     startedAt: now,
     expiresAt: now + windowMs,
   };
+
+  DoctrineEventBus.emit({
+    kind: 'intent_created',
+    robotId: robot.id,
+    robotName: robot.name,
+    now,
+    abilityId: best.setup.id,
+    synergyId: best.synergy.id,
+    phase: 'prepare',
+    reason: `Ventana abierta para ${best.synergy.name} (score ${best.score.toFixed(2)})`,
+  }, debug);
 
   const base = {
     ability: best.setup,

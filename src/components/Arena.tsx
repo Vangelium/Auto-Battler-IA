@@ -11,6 +11,7 @@ import { connectToRoom, sendOverrideDash, getSocket } from '../lib/socket';
 import { ComboSynthesizer } from '../ai/ComboSynthesizer';
 import { ABILITY_MAP, normalizeAbilityIds } from '../ai/AbilityPool';
 import { confirmDoctrineSignal } from '../ai/AbilityDoctrinePlanner';
+import { DoctrineEventBus } from '../game/DoctrineEventBus';
 import { getBiomeForWave } from '../constants';
 import { WaveManager } from '../game/WaveManager';
 import { BattleStatsRecorder } from '../game/BattleStatsRecorder';
@@ -1367,6 +1368,19 @@ const Arena = React.memo(function Arena({ activeUnitsConfig, onLog, onStatsUpdat
   useEffect(() => { onGameOverRef.current = onGameOver; }, [onGameOver]);
   useEffect(() => { onWaveStateChangeRef.current = onWaveStateChange; }, [onWaveStateChange]);
 
+  // Suscripción al bus de telemetría doctrinal.
+  // Solo reenvía al battle log técnico los eventos emitidos con debug=true.
+  // Para activar el debug doctrinal, pasar debug:true en AbilityDoctrinePlanInput.
+  useEffect(() => {
+    const unsub = DoctrineEventBus.subscribe(event => {
+      onLogRef.current(
+        `[D1:${event.kind}] ${event.robotName} | ${event.reason}`,
+        'learning',
+      );
+    });
+    return unsub;
+  }, []);
+
   useEffect(() => {
     if (triggerNextWave && triggerNextWave !== triggerNextWaveRef.current) {
       triggerNextWaveRef.current = triggerNextWave;
@@ -1487,6 +1501,7 @@ const Arena = React.memo(function Arena({ activeUnitsConfig, onLog, onStatsUpdat
       setBiome(currentBiome);
       startTimeRef.current = Date.now();
       onLogRef.current(`¡Nueva Oleada ${waveNum} iniciada en ${currentBiome.name}!`, 'info');
+      DoctrineEventBus.reset();
       
       // Regenerar entorno solo al inicio de la oleada
       const canvas = canvasRef.current;
