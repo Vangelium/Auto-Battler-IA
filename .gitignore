@@ -21,3 +21,4 @@ coverage/
 *.wav
 *.mp3
 *.ogg
+*-preview.png

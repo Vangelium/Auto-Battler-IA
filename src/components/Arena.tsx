@@ -11,10 +11,13 @@ import { connectToRoom, sendOverrideDash, getSocket } from '../lib/socket';
 import { ComboSynthesizer } from '../ai/ComboSynthesizer';
 import { ABILITY_MAP, normalizeAbilityIds } from '../ai/AbilityPool';
 import { confirmDoctrineSignal } from '../ai/AbilityDoctrinePlanner';
+import { recordDoctrineOutcome } from '../ai/DoctrineLearningEngine';
 import { DoctrineEventBus } from '../game/DoctrineEventBus';
 import { getBiomeForWave } from '../constants';
 import { WaveManager } from '../game/WaveManager';
 import { BattleStatsRecorder } from '../game/BattleStatsRecorder';
+import { activatePlannedAbility } from '../game/AbilityActivationSystem';
+import { continueBasicCombo, startBasicCombo } from '../game/BasicComboActivationSystem';
 import { AbilityEffectExecutor } from '../game/AbilityEffectExecutor';
 import { AbilityChannelSystem } from '../game/AbilityChannelSystem';
 import { CombatFeedback } from '../game/CombatFeedback';
@@ -25,11 +28,10 @@ import { getBaseProjectileSpeed } from '../game/ProjectileAimTuning';
 import type { AreaControlVisualKind } from '../game/AreaControlVisualFeedback';
 import { spawnMobilityBurstVisual, type MobilityVisualKind } from '../game/MobilityVisualFeedback';
 import {
-  getProjectileVisualProfile,
   spawnMuzzleFlashVisual,
   type OffensiveVisualFamily,
-  type ProjectileVisualProfile,
 } from '../game/OffensiveVisualFeedback';
+import { drawFractalProjectileVisual } from '../game/FractalProjectileRenderer';
 import {
   buildFirePatternShots,
   isExpandedFirePattern,
@@ -48,6 +50,27 @@ import { isHordeEnemy, updateHordeEnemy } from '../game/HordeCombatSystem';
 import { spawnRepairPulseVisual, type RepairVisualKind } from '../game/RepairVisualFeedback';
 import { getShieldVisualIntegrity, type ShieldVisualKind } from '../game/ShieldVisualFeedback';
 import { activateNanoShieldFromShot, tickNanoShieldTarjet } from '../game/NanoShieldTarjetEngine';
+import {
+  getActiveMeleeBurstTargetId,
+  hasMeleeStrikeCapability,
+  hasActiveMeleeBurst,
+  tickMeleeBurstDamage,
+  tickMeleeStrikeCooldown,
+  tryApplyMeleeStrike,
+  usesMeleeAsPrimaryWeapon,
+} from '../game/MeleeCombatSystem';
+import {
+  resolveTacticalCombatRole,
+  resolveTacticalDistanceDirective,
+} from '../game/TacticalDistanceSystem';
+import {
+  createDefaultFocusCamera,
+  findFocusableUnitAt,
+  resolveNextFocusedUnitId,
+  screenToWorldPoint,
+  updateFocusCamera,
+  type FocusCameraState,
+} from '../game/FocusCameraSystem';
 import { getProceduralBodySpec, updateProceduralBody } from '../game/ProceduralBody';
 import {
   resolveFractalBodyRenderBudget,
@@ -56,6 +79,7 @@ import {
   type FractalBodyRenderBudget,
   type FractalBodyVisualPlan,
 } from '../game/FractalBodyModules';
+import { drawFractalUnitBody } from '../game/FractalUnitRenderer';
 import {
   buildFractalHaloSegments,
   buildMerkabaTriangles,
@@ -364,62 +388,6 @@ function drawMerkabaShape(
   buildMerkabaTriangles({ x, y, radius, angle }).forEach(triangle => {
     drawFractalPolygon(ctx, triangle, fillStyle, strokeStyle, 1);
   });
-}
-
-function drawFractalProjectile(
-  ctx: CanvasRenderingContext2D,
-  projectile: Projectile,
-  profile: ProjectileVisualProfile,
-): void {
-  const angle = Math.atan2(projectile.vy, projectile.vx);
-  ctx.save();
-  ctx.translate(projectile.x, projectile.y);
-  ctx.rotate(angle);
-  ctx.fillStyle = profile.color;
-  ctx.strokeStyle = profile.accent;
-  ctx.lineWidth = Math.max(0.85, profile.width * 0.18);
-  ctx.shadowBlur = Math.min(profile.glow, 14);
-  ctx.shadowColor = profile.color;
-
-  if (profile.geometry === 'tri_spear' || profile.geometry === 'tri_beam') {
-    drawFractalPolygon(
-      ctx,
-      [
-        { x: profile.length * 0.55, y: 0 },
-        { x: -profile.length * 0.48, y: -profile.width * 0.62 },
-        { x: -profile.length * 0.22, y: 0 },
-        { x: -profile.length * 0.48, y: profile.width * 0.62 },
-      ],
-      profile.family === 'kinetic' ? 'rgba(146, 64, 14, 0.86)' : profile.color,
-      profile.accent,
-      Math.max(0.9, profile.width * 0.16),
-    );
-  } else if (profile.geometry === 'tri_merkaba') {
-    buildMerkabaTriangles({ x: 0, y: 0, radius: profile.coreRadius, angle: 0 }).forEach(triangle => {
-      drawFractalPolygon(ctx, triangle, profile.color, profile.accent, 1);
-    });
-  } else if (profile.geometry === 'tri_cluster') {
-    for (let i = 0; i < 3; i += 1) {
-      const offset = (i - 1) * profile.width * 0.55;
-      drawFractalPolygon(
-        ctx,
-        buildTriPlate({ x: -i * profile.width * 0.35, y: offset, radius: profile.coreRadius * (0.72 - i * 0.08), angle: 0, aspect: 1.35 }),
-        profile.color,
-        profile.accent,
-        1,
-      );
-    }
-  } else {
-    drawFractalPolygon(
-      ctx,
-      buildTriPlate({ x: 0, y: 0, radius: profile.coreRadius, angle: 0, aspect: 1.55 }),
-      profile.color,
-      profile.accent,
-      1,
-    );
-  }
-
-  ctx.restore();
 }
 
 function getTriPlateAspect(profile: ProceduralBodyState['profile']): number {
@@ -1243,13 +1211,14 @@ function upsertBehaviorProtocol(
 }
 
 function getEffectiveViewRange(robot: RobotState): number {
-  const role = getOrganCombatRole(robot);
+  const role = resolveTacticalCombatRole(robot);
   const baseRange = robot.viewRange ?? 500;
   const passives = robot.passiveAbilities || [];
   const roleSensorBonus =
     role === 'sniper' ? 120 :
     role === 'flanker' ? 60 :
     role === 'support' ? 40 :
+    role === 'controller' ? 55 :
     0;
   const equipmentSensorBonus = passives.includes('tactical_vision') ? 110 : 0;
 
@@ -1257,13 +1226,16 @@ function getEffectiveViewRange(robot: RobotState): number {
 }
 
 function getEffectiveWeaponRange(robot: RobotState): number {
-  const role = getOrganCombatRole(robot);
+  const role = resolveTacticalCombatRole(robot);
   const sensorRange = getEffectiveViewRange(robot);
 
   if (role === 'sniper') return Math.min(860, sensorRange);
-  if (role === 'brawler') return Math.min(460, sensorRange);
+  if (role === 'melee') return Math.min(300, sensorRange);
+  if (role === 'tank') return Math.min(480, sensorRange);
   if (role === 'support') return Math.min(560, sensorRange);
-  if (role === 'disruptor') return Math.min(640, sensorRange);
+  if (role === 'controller') return Math.min(640, sensorRange);
+  if (role === 'summoner') return Math.min(590, sensorRange);
+  if (role === 'flanker') return Math.min(560, sensorRange);
 
   return Math.min(620, sensorRange);
 }
@@ -1306,6 +1278,9 @@ const Arena = React.memo(function Arena({ activeUnitsConfig, onLog, onStatsUpdat
   const labAbilityLocksRef = useRef<Record<string, number>>({});
   const isGameOverRef = useRef(false);
   const noegenesisBattleIdRef = useRef(`arena_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`);
+  const focusedUnitIdRef = useRef<string | null>(null);
+  const focusCameraRef = useRef<FocusCameraState>({ x: 0, y: 0, zoom: 1 });
+  const [focusedUnitId, setFocusedUnitId] = useState<string | null>(null);
 
   const mapRadiusRef = useRef<number>(0);
   const birthQueueRef = useRef<RobotState[]>([]);
@@ -1327,6 +1302,13 @@ const Arena = React.memo(function Arena({ activeUnitsConfig, onLog, onStatsUpdat
   const activeUnitsConfigRef = useRef(activeUnitsConfig);
   const biomeRef = useRef(biome);
   const backgroundObjectsRef = useRef<{ asteroids: {x:number, y:number, r:number}[], particles: {x:number, y:number}[] }>({ asteroids: [], particles: [] });
+
+  const toggleFocusedUnit = (unitId: string | null) => {
+    const nextFocusedId = resolveNextFocusedUnitId(focusedUnitIdRef.current, unitId);
+    focusedUnitIdRef.current = nextFocusedId;
+    setFocusedUnitId(nextFocusedId);
+    onSelectRobot(nextFocusedId ?? unitId);
+  };
 
   const enqueueFloatingText = (
     x: number,
@@ -1883,6 +1865,7 @@ const Arena = React.memo(function Arena({ activeUnitsConfig, onLog, onStatsUpdat
         radius: shot.radius,
         weaponType,
         pierces: shot.pierces,
+        projectileBehavior: shot.projectileBehavior ? { ...shot.projectileBehavior } : undefined,
       });
       spawnMuzzleFlashVisual({
         shooter: robot,
@@ -3060,36 +3043,28 @@ const Arena = React.memo(function Arena({ activeUnitsConfig, onLog, onStatsUpdat
         if (robot.frustration < 0) robot.frustration = 0;
       }
 
-      // Stress overload adjusts combat posture without making the unit fail.
-      const stressDistanceShift =
-        stressDoctrine === 'evasion' ? stressLevel * 90 :
-        stressDoctrine === 'damage' ? -stressLevel * 55 :
-        stressDoctrine === 'shield' ? stressLevel * 20 :
-        -stressLevel * 25;
-      const roleDistanceShift =
-        organRole === 'sniper' ? 150 :
-        organRole === 'support' ? 110 :
-        organRole === 'flanker' ? 55 :
-        organRole === 'disruptor' ? 35 :
-        organRole === 'brawler' ? -60 :
-        0;
-      const optimalDistance = Math.max(
-        70,
-        100 + (robot.evasion * 160) - (robot.aggressiveness * 90) + stressDistanceShift + roleDistanceShift
-      );
+      const weaponRangeForPosture = getEffectiveWeaponRange(robot);
+      const tacticalDistance = resolveTacticalDistanceDirective({
+        unit: robot,
+        distance,
+        hasLineOfSight: hasLOS,
+        weaponRange: weaponRangeForPosture,
+      });
+      const tacticalRole = tacticalDistance.role;
+      const optimalDistance = tacticalDistance.idealDistance;
 
-      if (distance > optimalDistance + 50 || !hasLOS) {
-        targetAngle = angleToEnemy + (!hasLOS ? Math.sin(Date.now() / 300) * 0.3 * robot.flankDirection : 0);
+      if (tacticalDistance.posture === 'advance') {
+        targetAngle = angleToEnemy + tacticalDistance.angleOffset * robot.flankDirection;
         moving = true;
-        speedMult = 0.8 + (robot.aggressiveness * 0.4);
-      } else if (distance < optimalDistance - 50) {
-        targetAngle = angleToEnemy + Math.PI;
+        speedMult = tacticalDistance.speedMultiplier;
+      } else if (tacticalDistance.posture === 'retreat') {
+        targetAngle = angleToEnemy + tacticalDistance.angleOffset;
         moving = true;
-        speedMult = 0.6 + (robot.evasion * 0.5);
+        speedMult = tacticalDistance.speedMultiplier;
       } else {
-        targetAngle = angleToEnemy + (Math.PI / 2) * robot.flankDirection;
+        targetAngle = angleToEnemy + tacticalDistance.angleOffset * robot.flankDirection;
         moving = true;
-        speedMult = 0.5 + (robot.evasion * 0.5);
+        speedMult = tacticalDistance.speedMultiplier;
       }
 
       const retreatThreshold = (robot as any).organSelfPreservationThreshold as number | undefined;
@@ -3106,13 +3081,13 @@ const Arena = React.memo(function Arena({ activeUnitsConfig, onLog, onStatsUpdat
         }
       }
 
-      if (organRole === 'flanker' && healthPercent >= ((retreatThreshold ?? 0) + 0.08)) {
+      if ((organRole === 'flanker' || tacticalRole === 'flanker') && healthPercent >= ((retreatThreshold ?? 0) + 0.08)) {
         targetAngle += (Math.PI / 5) * robot.flankDirection;
         speedMult *= 1.08;
       } else if (organRole === 'brawler' && distance < 280) {
         targetAngle = angleToEnemy;
         speedMult *= 1.12;
-      } else if (organRole === 'sniper' && distance < optimalDistance) {
+      } else if ((organRole === 'sniper' || tacticalRole === 'sniper') && distance < optimalDistance) {
         speedMult *= 0.9;
       }
 
@@ -3292,6 +3267,56 @@ const Arena = React.memo(function Arena({ activeUnitsConfig, onLog, onStatsUpdat
         }
       }
 
+      const meleeBurstTargetId = getActiveMeleeBurstTargetId(robot);
+      if (meleeBurstTargetId) {
+        const burstTarget = allUnits.find(unit => unit.id === meleeBurstTargetId && unit.currentHealth > 0) ?? null;
+        const healthBeforeCut = burstTarget?.currentHealth ?? 0;
+        const meleeCut = tickMeleeBurstDamage({
+          attacker: robot,
+          target: burstTarget,
+          particles: particlesRef.current,
+          now: Date.now(),
+        });
+
+        if (meleeCut.struck && burstTarget && meleeCut.damage > 0) {
+          applyPlayerDamageFeedback(burstTarget, meleeCut.damage);
+          BattleStatsRecorder.recordDamage(robot, burstTarget, meleeCut.damage);
+
+          if (healthBeforeCut > 0 && burstTarget.currentHealth <= 0) {
+            BattleStatsRecorder.recordKill(robot);
+          }
+        }
+      }
+
+      if (target && target.currentHealth > 0 && hasMeleeStrikeCapability(robot)) {
+        targetAngle = angleToEnemy;
+        const meleeContactBand = robot.radius + target.radius + 28;
+        if (distance > meleeContactBand && distance < 260) {
+          moving = true;
+          speedMult *= 1.06;
+        } else if (distance <= meleeContactBand) {
+          speedMult *= 0.55;
+        }
+
+        if (!hasActiveMeleeBurst(robot) && (hasLOS || distance < robot.radius + target.radius + 12)) {
+          const meleeStrike = tryApplyMeleeStrike({
+            attacker: robot,
+            target,
+            particles: particlesRef.current,
+            baseDamage: getEffectiveDamage(robot),
+            now: Date.now(),
+          });
+
+          if (meleeStrike.struck) {
+            TacticalScribe.recordAction(
+              robot,
+              'melee_burst',
+              allUnits.filter(unit => unit.team !== robot.team && unit.currentHealth > 0).length
+            );
+          }
+        }
+      }
+
       // --- MODULAR BEHAVIOR EXECUTION ---
       if (robot.behaviors) {
         robot.behaviors.forEach(behavior => {
@@ -3305,26 +3330,7 @@ const Arena = React.memo(function Arena({ activeUnitsConfig, onLog, onStatsUpdat
              targetAngle = angleToEnemy;
              speedMult *= 1.18 + behavior.intensity * 0.45;
 
-             if (distance < robot.radius + target.radius + 14) {
-               const biteDamage = Math.max(4, getEffectiveDamage(robot) * (0.5 + behavior.intensity * 0.45));
-               target.currentHealth -= biteDamage;
-               target.damageFlashTimer = 12;
-               target.lastDamageTakenInWindow = (target.lastDamageTakenInWindow || 0) + biteDamage;
-               robot.lastDamageDealtInWindow = (robot.lastDamageDealtInWindow || 0) + biteDamage;
-               applyPlayerDamageFeedback(target, biteDamage);
-               addFloatingText(target.x, target.y - 18, 'IMPACTO CUERPO A CUERPO', '#ef4444');
-               particlesRef.current.push({
-                 x: target.x,
-                 y: target.y,
-                 vx: Math.cos(angleToEnemy) * 2,
-                 vy: Math.sin(angleToEnemy) * 2,
-                 life: 0.75,
-                 decay: 0.06,
-                 color: '#ef4444',
-                 size: 5,
-               });
-               behavior.cooldown = Math.max(24, Math.round(44 - behavior.intensity * 10));
-            } else if (GlobalRNG.random() < 0.05 * behavior.intensity) {
+             if (distance >= robot.radius + target.radius + 14 && GlobalRNG.random() < 0.05 * behavior.intensity) {
                robot.isDashing = true;
                robot.dashTimer = 30; // 0.5s dash
                spawnMobilityBurstVisual({
@@ -3548,6 +3554,7 @@ const Arena = React.memo(function Arena({ activeUnitsConfig, onLog, onStatsUpdat
           brain.updateTactics(robot, threats);
 
           const enemyCount = allUnits.filter(u => u.id !== robot.id && u.team !== robot.team && u.currentHealth > 0).length;
+          robot.visibleEnemyCount = enemyCount;
           const abilityContext = {
             hpPercent:        robot.currentHealth / getEffectiveHealthMax(robot),
             ovrPercent:       (robot.overload || 0) / 100,
@@ -3583,25 +3590,16 @@ const Arena = React.memo(function Arena({ activeUnitsConfig, onLog, onStatsUpdat
 
           if (result?.ability) {
             const ability = result.ability;
-            if ((robot.overload || 0) >= ability.ovrCost) {
-              robot.overload = (robot.overload || 0) - ability.ovrCost;
-              robot.abilityCooldowns[ability.id] = ability.cooldown;
-              robot.activeAbilityId = ability.id;
-              BattleStatsRecorder.recordAbilityUse(robot, ability.id);
-              CombatEventBus.emit({
-                type: 'ability_used',
-                sourceId: robot.id,
-                sourceName: robot.name,
-                targetId: target?.id,
-                targetName: target?.name,
-                abilityId: ability.id,
-                abilityName: ability.name,
-                message: `${robot.name} activa ${ability.name}`,
-                tags: ['ai'],
-              });
-              logicActionTriggered = true;
-              activateAbility(robot, ability.id, allUnits, target, targetAngle);
-              const synergy = AbilityComboEngine.tryTrigger({
+            const activation = activatePlannedAbility({
+              robot,
+              ability,
+              allUnits,
+              target,
+              targetAngle,
+              enemyCount,
+              pendingDoctrineSignal: result.pendingDoctrineSignal,
+              activateAbilityEffect: activateAbility,
+              tryTriggerSynergy: () => AbilityComboEngine.tryTrigger({
                 robot,
                 abilityId: ability.id,
                 allUnits,
@@ -3612,25 +3610,16 @@ const Arena = React.memo(function Arena({ activeUnitsConfig, onLog, onStatsUpdat
                 addFloatingText,
                 onLog: onLogRef.current,
                 recordDamage: BattleStatsRecorder.recordDamage,
-              });
-              if (synergy) {
-                synergy.events.forEach(event => CombatEventBus.emit(event));
-                BattleStatsRecorder.recordAbilityUse(robot, `combo:${synergy.id}`);
-                TacticalScribe.recordAction(robot, `combo:${synergy.id}`, enemyCount);
-              }
-              // Bug 2 fix: confirmar señal doctrinal SOLO aquí, tras éxito de activación.
-              // Bug 3 fix: la señal usa signal.at (tiempo del motor), no Date.now().
-              if (result.pendingDoctrineSignal?.abilityId === ability.id) {
-                const signal = result.pendingDoctrineSignal;
-                confirmDoctrineSignal(robot, signal);
-                const doctrineText = signal.phase === 'finish' ? 'REMATE DOCTRINAL' : 'VENTANA TACTICA';
-                addFloatingText(robot.x, robot.y - 62, doctrineText, signal.phase === 'finish' ? '#fbbf24' : '#67e8f9');
-                onLogRef.current(`[DOCTRINA] ${robot.name}: ${signal.doctrineLabel}.`, 'learning');
-              }
-              addFloatingText(robot.x, robot.y - 45, `✦ ${ability.name}`, '#60a5fa');
-              onLogRef.current(`[HABILIDAD] ${robot.name} activa: ${ability.name}`, 'combat');
-              TacticalScribe.recordAction(robot, ability.id, enemyCount);
-            }
+              }),
+              recordAbilityUse: (unit, abilityId) => BattleStatsRecorder.recordAbilityUse(unit, abilityId),
+              emitCombatEvent: event => CombatEventBus.emit(event),
+              recordTacticalAction: (unit, action, count) => TacticalScribe.recordAction(unit, action, count),
+              addFloatingText,
+              log: onLogRef.current,
+              confirmDoctrineSignal,
+              recordDoctrineOutcome,
+            });
+            logicActionTriggered = activation.activated;
           }
 
           // ── CAPA 2: Combos (AIBrain) ────────────────────────────────────────
@@ -3638,41 +3627,50 @@ const Arena = React.memo(function Arena({ activeUnitsConfig, onLog, onStatsUpdat
           if (!logicActionTriggered && robot.combos && robot.combos.length > 0) {
             const chosenCombo = brain.decideCombo(robot, threats, robot.combos, isAutonomous);
             if (chosenCombo) {
-              addFloatingText(robot.x, robot.y - 40, `⚡ ${chosenCombo.name}`, '#c084fc');
-              onLogRef.current(`[COMBO] ${robot.name} inicia: ${chosenCombo.name}`, 'combat');
-              robot.comboState = {
-                comboId: chosenCombo.id,
-                comboName: chosenCombo.name,
-                currentStepIndex: 0,
-                stepTimer: 0,
-                isFinished: false,
-                isFailed: false,
-              };
-              CombatEventBus.emit({
-                type: 'combo_started',
-                sourceId: robot.id,
-                sourceName: robot.name,
-                comboId: chosenCombo.id,
-                comboName: chosenCombo.name,
-                message: `${robot.name} inicia ${chosenCombo.name}`,
-                tags: ['basic_combo'],
-              });
-              logicActionTriggered = true;
               const enemiesCount = allUnits.filter(u => u.team !== robot.team && u.currentHealth > 0).length;
-              ComboExecutor.process(robot, chosenCombo, onLogRef.current, projectilesRef.current, particlesRef.current, targetAngle, enemiesCount, brain);
+              const comboStart = startBasicCombo({
+                robot,
+                combo: chosenCombo,
+                projectiles: projectilesRef.current,
+                particles: particlesRef.current,
+                targetAngle,
+                enemyCount: enemiesCount,
+                threatCount: threats.length,
+                brain,
+                log: onLogRef.current,
+                addFloatingText,
+                emitCombatEvent: event => CombatEventBus.emit(event),
+                processCombo: (unit, comboDef, log, projectiles, particles, angle, count, comboBrain) =>
+                  ComboExecutor.process(unit, comboDef, log, projectiles, particles, angle, count, comboBrain),
+                evaluateComboResult: (unit, comboId, result) => brain.evaluateComboResult(unit, comboId, result),
+              });
+              logicActionTriggered = comboStart.started;
             }
           }
         } else if (robot.comboState && !robot.comboState.isFinished) {
           // Combo en curso — continuar ejecución
-          logicActionTriggered = true;
           const combo = robot.combos?.find(c => c.id === robot.comboState?.comboId);
           const brain = brainsRef.current.get(robot.classId);
-          if (combo) {
-            const enemiesCount = allUnits.filter(u => u.team !== robot.team && u.currentHealth > 0).length;
-            ComboExecutor.process(robot, combo, onLogRef.current, projectilesRef.current, particlesRef.current, targetAngle, enemiesCount, brain);
-          } else {
-            robot.comboState.isFinished = true;
-          }
+          const enemiesCount = allUnits.filter(u => u.team !== robot.team && u.currentHealth > 0).length;
+          const comboContinuation = continueBasicCombo({
+            robot,
+            combo,
+            projectiles: projectilesRef.current,
+            particles: particlesRef.current,
+            targetAngle,
+            enemyCount: enemiesCount,
+            threatCount: Number((robot as any).__recentIncomingProjectiles || 0),
+            brain,
+            log: onLogRef.current,
+            addFloatingText,
+            emitCombatEvent: event => CombatEventBus.emit(event),
+            processCombo: (unit, comboDef, log, projectiles, particles, angle, count, comboBrain) =>
+              ComboExecutor.process(unit, comboDef, log, projectiles, particles, angle, count, comboBrain),
+            evaluateComboResult: brain
+              ? (unit, comboId, result) => brain.evaluateComboResult(unit, comboId, result)
+              : undefined,
+          });
+          logicActionTriggered = comboContinuation.continued || comboContinuation.reason === 'missing_combo';
         }
       }
 
@@ -3701,7 +3699,8 @@ const Arena = React.memo(function Arena({ activeUnitsConfig, onLog, onStatsUpdat
       }
 
       const weaponRange = getEffectiveWeaponRange(robot);
-      if (!robot.isDashing && robot.currentCooldown <= 0 && distance < weaponRange && hasLOS) {
+      const meleePrimaryWeapon = usesMeleeAsPrimaryWeapon(robot);
+      if (!meleePrimaryWeapon && !robot.isDashing && robot.currentCooldown <= 0 && distance < weaponRange && hasLOS) {
           // Stress narrows aim while cohesion keeps the shot stable.
           const baseSpread = (1 - robot.aggressiveness) * 0.15;
           const cohesionBonus = ((robot.resonantCohesion || 1.0) - 1.0) * 0.2; // Bonus de precisión basado en cohesión por encima de 1.0
@@ -4118,6 +4117,11 @@ const Arena = React.memo(function Arena({ activeUnitsConfig, onLog, onStatsUpdat
         if (robot.dashTimer && robot.dashTimer > 0) {
           robot.dashTimer--;
           if (robot.dashTimer <= 0) robot.isDashing = false;
+        }
+
+        tickMeleeStrikeCooldown(robot);
+        if ((robot as any).__meleeStrikeTimer > 0) {
+          (robot as any).__meleeStrikeTimer--;
         }
         
         if (robot.learningPenaltyTimer && robot.learningPenaltyTimer > 0) {
@@ -4583,6 +4587,27 @@ const Arena = React.memo(function Arena({ activeUnitsConfig, onLog, onStatsUpdat
         if (screenShake < 0.5) screenShake = 0;
       }
 
+      const focusedUnit = focusedUnitIdRef.current
+        ? activeUnits.find(unit => unit.id === focusedUnitIdRef.current && unit.currentHealth > 0) ?? null
+        : null;
+      if (focusedUnitIdRef.current && !focusedUnit) {
+        focusedUnitIdRef.current = null;
+        setFocusedUnitId(null);
+      }
+      focusCameraRef.current = updateFocusCamera({
+        camera: focusCameraRef.current.x > 0 && focusCameraRef.current.y > 0 && focusCameraRef.current.zoom > 0
+          ? focusCameraRef.current
+          : createDefaultFocusCamera({ width: canvas.width, height: canvas.height }),
+        viewport: { width: canvas.width, height: canvas.height },
+        target: focusedUnit ? { x: focusedUnit.x, y: focusedUnit.y } : null,
+        focusZoom: canvas.width < 720 ? 1.72 : 1.86,
+        smoothing: focusedUnit ? 0.12 : 0.1,
+      });
+      const focusCamera = focusCameraRef.current;
+      ctx.translate(canvas.width / 2, canvas.height / 2);
+      ctx.scale(focusCamera.zoom, focusCamera.zoom);
+      ctx.translate(-focusCamera.x, -focusCamera.y);
+
       // Draw Shrinking Boundary
       ctx.beginPath();
       ctx.arc(canvas.width / 2, canvas.height / 2, mapRadiusRef.current, 0, Math.PI * 2);
@@ -4657,8 +4682,7 @@ const Arena = React.memo(function Arena({ activeUnitsConfig, onLog, onStatsUpdat
 
       // Draw Projectiles
       projectilesRef.current.forEach(p => {
-        const profile = getProjectileVisualProfile(p);
-        drawFractalProjectile(ctx, p, profile);
+        drawFractalProjectileVisual(ctx, p);
         ctx.shadowBlur = 0;
       });
 
@@ -4948,7 +4972,7 @@ const Arena = React.memo(function Arena({ activeUnitsConfig, onLog, onStatsUpdat
           isPlayerUnit: robot.team === 'player',
           isSelected,
         });
-        drawProceduralBody(ctx, robot, proceduralBody, Date.now(), fractalBodyPlan, fractalRenderBudget);
+        drawFractalUnitBody(ctx, robot, proceduralBody, Date.now(), fractalBodyPlan, fractalRenderBudget);
 
         // Add glitch/shake effect to the robot model itself when damaged
         let rx = 0;
@@ -5532,8 +5556,6 @@ const Arena = React.memo(function Arena({ activeUnitsConfig, onLog, onStatsUpdat
         }
       });
 
-      ctx.restore(); // Restore from screen shake
-
       // Draw Floating Texts
       floatingTextsRef.current.forEach(ft => {
         ctx.save();
@@ -5546,6 +5568,8 @@ const Arena = React.memo(function Arena({ activeUnitsConfig, onLog, onStatsUpdat
         ctx.fillText(ft.text, ft.x, ft.y);
         ctx.restore();
       });
+
+      ctx.restore(); // Restore from focus camera + screen shake
 
       // Draw Global Red Flash Overlay
       if (globalRedFlash > 0) {
@@ -5629,10 +5653,12 @@ const Arena = React.memo(function Arena({ activeUnitsConfig, onLog, onStatsUpdat
             <div 
               key={`status-bar-${robot.id}`}
               onClick={() => {
-                onSelectRobot(robot.id);
+                toggleFocusedUnit(robot.id);
               }}
               className={`px-3 py-1.5 rounded-sm border text-[9px] font-mono transition-all backdrop-blur-md cursor-pointer hover:bg-white/10 flex flex-col gap-1 ${
-                selectedRobotId === robot.id ? 'border-cyan-500/50 bg-cyan-900/20 text-cyan-300' : 'border-slate-700 bg-slate-900/60 text-slate-400'
+                focusedUnitId === robot.id
+                  ? 'border-amber-300/70 bg-amber-400/15 text-amber-100 shadow-[0_0_18px_rgba(251,191,36,0.22)]'
+                  : selectedRobotId === robot.id ? 'border-cyan-500/50 bg-cyan-900/20 text-cyan-300' : 'border-slate-700 bg-slate-900/60 text-slate-400'
               }`}
             >
               <div className="flex justify-between items-center gap-4">
@@ -5658,22 +5684,32 @@ const Arena = React.memo(function Arena({ activeUnitsConfig, onLog, onStatsUpdat
             const canvas = canvasRef.current;
             if (!canvas) return;
             const rect = canvas.getBoundingClientRect();
-            const x = e.clientX - rect.left;
-            const y = e.clientY - rect.top;
+            const screenPoint = {
+              x: (e.clientX - rect.left) * (canvas.width / Math.max(1, rect.width)),
+              y: (e.clientY - rect.top) * (canvas.height / Math.max(1, rect.height)),
+            };
+            const worldPoint = screenToWorldPoint({
+              screen: screenPoint,
+              viewport: { width: canvas.width, height: canvas.height },
+              camera: focusCameraRef.current.zoom > 0
+                && focusCameraRef.current.x > 0
+                && focusCameraRef.current.y > 0
+                ? focusCameraRef.current
+                : createDefaultFocusCamera({ width: canvas.width, height: canvas.height }),
+            });
             
-            // Check for units
-            let found = false;
-            for (const robot of activeUnitsRef.current) {
-              const dx = robot.x - x;
-              const dy = robot.y - y;
-              const dist = Math.sqrt(dx * dx + dy * dy);
-              if (dist < robot.radius * 2) {
-                onSelectRobot(robot.id);
-                found = true;
-                break;
-              }
+            const clickedUnit = findFocusableUnitAt({
+              point: worldPoint,
+              units: activeUnitsRef.current,
+            });
+
+            if (clickedUnit) {
+              toggleFocusedUnit(clickedUnit.id);
+            } else {
+              focusedUnitIdRef.current = null;
+              setFocusedUnitId(null);
+              onSelectRobot(null);
             }
-            if (!found) onSelectRobot(null);
           }}
           className="block w-full h-full cursor-crosshair"
         />

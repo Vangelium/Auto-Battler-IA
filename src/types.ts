@@ -8,6 +8,7 @@ import type {
   NoegenesisMemoryEvent,
   SoulId,
 } from './systems/noegenesis/NoegenesisTypes';
+import type { ComboDoctrineDirectiveMode } from './ai/DoctrineDirectiveEngine';
 
 export type GameState = 'setup' | 'playing' | 'gameover' | 'workshop' | 'tutorial' | 'history';
 
@@ -132,6 +133,18 @@ export interface ChipDefinition {
 
 export type FirePatternMode = 'single' | 'burst' | 'stream';
 export type FireLaneCount = 1 | 2 | 3 | 6 | 9;
+export type ProjectileBehaviorKind = 'standard' | 'homing' | 'explosive' | 'homing_explosive' | 'beam';
+
+export interface ProjectileBehaviorConfig {
+  kind: ProjectileBehaviorKind;
+  seekRange?: number;
+  turnRate?: number;
+  explosionRadius?: number;
+  explosionDamageScale?: number;
+  beamDuration?: number;
+  beamTickDamageScale?: number;
+  beamRange?: number;
+}
 
 export interface FirePatternConfig {
   mode: FirePatternMode;
@@ -143,6 +156,7 @@ export interface FirePatternConfig {
   damageMultiplier?: number;
   projectileRadiusScale?: number;
   spread?: number;
+  projectileBehavior?: ProjectileBehaviorConfig;
 }
 
 export type WeaponTarjetId = string;
@@ -157,6 +171,7 @@ export interface WeaponTarjetModifier {
   damageMultiplier?: number;
   projectileRadiusScale?: number;
   spread?: number;
+  projectileBehavior?: ProjectileBehaviorConfig;
 }
 
 export interface WeaponTarjetDefinition {
@@ -196,6 +211,7 @@ export interface RobotConfig {
   firePattern?: FirePatternConfig;
   weaponFrame?: WeaponFrameConfig;
   weaponTarjets?: WeaponTarjetId[];
+  weaponTarjetUpgrades?: Record<WeaponTarjetId, number>;
   proceduralProfile?: ProceduralProfileId;
   locomotionType?: 'tracks' | 'thrusters' | 'bipedal';
   team?: string;
@@ -247,7 +263,19 @@ export interface ComboExecutionState {
   stepTimer: number;
   isFinished: boolean;
   isFailed: boolean;
+  learningSnapshot?: ComboLearningSnapshot;
 }
+
+export interface ComboLearningSnapshot {
+  kills: number;
+  damageDealt: number;
+  damageTaken: number;
+  healthRatio: number;
+  enemyCount: number;
+  threatCount: number;
+}
+
+export type ComboLearningOutcome = 'kill' | 'evade' | 'interrupted' | 'waste' | 'lethal' | 'completed';
 
 export interface AbilityDoctrineIntent {
   synergyId: string;
@@ -541,6 +569,7 @@ export interface RobotState extends RobotConfig {
   dashTimer?: number;
   learningPenaltyTimer?: number;
   damageFlashTimer?: number;
+  visibleEnemyCount?: number;
   currentTargetId?: string;
   isInvulnerable?: boolean;
   rockShieldTimer?: number;
@@ -590,6 +619,9 @@ export interface Projectile {
   life?: number;
   pierces?: number;
   piercedIds?: string[];
+  projectileBehavior?: ProjectileBehaviorConfig;
+  beamTargetId?: string;
+  beamTicksRemaining?: number;
 }
 
 export interface Particle {
@@ -712,6 +744,8 @@ export interface AIReactionWeights {
   panicLevel: number;
   reactionThreshold: number; // TTC in frames
   abilityLearnedWeights: Record<string, number>; // Ability weights
+  comboContextWeights?: Record<string, number>;
+  comboDoctrineDirectives?: Record<string, ComboDoctrineDirectiveMode>;
   aggressiveness: number;
   evasion: number;
   currentMood?: number;

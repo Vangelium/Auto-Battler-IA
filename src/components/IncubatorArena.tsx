@@ -1,8 +1,26 @@
-import React, { useEffect, useRef } from 'react';
-import { RobotConfig } from '../types';
+import React, { useEffect, useRef, useState } from 'react';
+import type { ProceduralBodyState, Projectile, RobotConfig } from '../types';
 import { UnitIdentity } from '../utils/UnitIdentityManager';
 import { ViveroLogEntry, IncubatorEvent } from '../utils/NarrativeEngine';
 import type { NoegenesisMemoryEvent } from '../systems/noegenesis/NoegenesisTypes';
+import { updateProceduralBody } from '../game/ProceduralBody';
+import { resolveFractalBodyRenderBudget, resolveFractalBodyVisualPlan } from '../game/FractalBodyModules';
+import { createFractalRenderRobot, drawFractalUnitBody } from '../game/FractalUnitRenderer';
+import { drawFractalProjectileVisual } from '../game/FractalProjectileRenderer';
+import {
+  createIncubatorTrainingSignal,
+  createIncubatorTrainingShot,
+  getIncubatorContactTrainingDamage,
+  resolveIncubatorProjectileHit,
+} from '../game/IncubatorTrainingField';
+import {
+  createDefaultFocusCamera,
+  findFocusableUnitAt,
+  resolveNextFocusedUnitId,
+  screenToWorldPoint,
+  updateFocusCamera,
+  type FocusCameraState,
+} from '../game/FocusCameraSystem';
 
 interface IncubatorArenaProps {
   robots: RobotConfig[];
@@ -10,6 +28,8 @@ interface IncubatorArenaProps {
   logs?: ViveroLogEntry[];
   noegenesisEvent?: NoegenesisMemoryEvent;
   genesisReconstruction?: number;
+  selectedRobotId?: string | null;
+  onSelectRobot?: (id: string | null) => void;
 }
 
 type BehaviorState = 'IDLE' | 'PATROL' | 'OBSERVE' | 'REPAIR' | 'SPARRING' | 'WANDER';
@@ -37,6 +57,7 @@ interface SimRobot {
   classId: string;
   activeEvent?: string | null;
   eventTimer: number;
+  proceduralBody?: ProceduralBodyState;
   // Specific part IDs for behavior logic
   systemId?: string;
   weaponId?: string;
@@ -63,6 +84,8 @@ interface SimParticle {
 }
 
 interface SimProjectile {
+  ownerId?: string;
+  targetId?: string;
   x: number;
   y: number;
   vx: number;
@@ -71,6 +94,7 @@ interface SimProjectile {
   color: string;
   weaponType?: string;
   radius: number;
+  damage?: number;
 }
 
 interface MemoryPulse {
@@ -80,6 +104,15 @@ interface MemoryPulse {
   color: string;
   label: string;
   angle: number;
+}
+
+interface TrainingSignalPulse {
+  id: string;
+  x: number;
+  y: number;
+  label: string;
+  life: number;
+  color: string;
 }
 
 interface SimIntruder {
@@ -439,6 +472,40 @@ function drawMemoryPulses(
   ctx.restore();
 }
 
+function drawTrainingSignals(ctx: CanvasRenderingContext2D, signals: TrainingSignalPulse[]) {
+  if (signals.length === 0) return;
+
+  ctx.save();
+  ctx.globalCompositeOperation = 'lighter';
+  ctx.font = '9px monospace';
+  ctx.textAlign = 'center';
+
+  for (let index = signals.length - 1; index >= 0; index -= 1) {
+    const signal = signals[index];
+    signal.life -= 0.018;
+    signal.y -= 0.22;
+
+    if (signal.life <= 0) {
+      signals.splice(index, 1);
+      continue;
+    }
+
+    const alpha = Math.max(0, Math.min(1, signal.life));
+    ctx.beginPath();
+    ctx.arc(signal.x, signal.y, 10 + (1 - alpha) * 14, 0, Math.PI * 2);
+    ctx.strokeStyle = signal.color.replace('ALPHA', String(0.18 * alpha));
+    ctx.lineWidth = 1;
+    ctx.stroke();
+
+    if (alpha > 0.38) {
+      ctx.fillStyle = signal.color.replace('ALPHA', String(0.72 * alpha));
+      ctx.fillText(signal.label.toUpperCase(), signal.x, signal.y - 14);
+    }
+  }
+
+  ctx.restore();
+}
+
 function drawCoreStatus(
   ctx: CanvasRenderingContext2D,
   width: number,
@@ -469,7 +536,7 @@ function drawCoreStatus(
 
   ctx.fillStyle = 'rgba(148, 163, 184, 0.78)';
   ctx.font = '9px monospace';
-  ctx.fillText(`${robotCount} automatas  |  ${intruderCount} intrusos`, x + 14, y + 40);
+  ctx.fillText(`${robotCount} automatas  |  ${intruderCount} simulacros`, x + 14, y + 40);
 
   ctx.fillStyle = 'rgba(15, 23, 42, 0.92)';
   ctx.fillRect(x + 14, y + 52, panelWidth - 28, 7);
@@ -492,13 +559,20 @@ export default function IncubatorArena({
   logs,
   noegenesisEvent,
   genesisReconstruction = 0,
+  selectedRobotId,
+  onSelectRobot,
 }: IncubatorArenaProps) {
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const reqRef = useRef<number>();
+  const focusCameraRef = useRef<FocusCameraState>({ x: 0, y: 0, zoom: 1 });
+  const focusedRobotIdRef = useRef<string | null>(null);
+  const onSelectRobotRef = useRef(onSelectRobot);
   const lastLogIdRef = useRef<number>(-1);
   const lastNoegenesisEventIdRef = useRef<string>();
   const queuedEventsRef = useRef<IncubatorEvent[]>([]);
   const memoryPulsesRef = useRef<MemoryPulse[]>([]);
+  const trainingSignalsRef = useRef<TrainingSignalPulse[]>([]);
+  const [focusedRobotId, setFocusedRobotId] = useState<string | null>(null);
   // Diccionario por id — evita desalineación de identidad si se borra un robot del medio
   const simRobotsRef = useRef<Record<string, SimRobot>>({});
   const intrudersRef = useRef<SimIntruder[]>([]);
@@ -510,6 +584,16 @@ export default function IncubatorArena({
     breachTimer: 0,
     lastIntruderId: 0,
   });
+
+  useEffect(() => {
+    onSelectRobotRef.current = onSelectRobot;
+  }, [onSelectRobot]);
+
+  useEffect(() => {
+    if (!selectedRobotId) return;
+    focusedRobotIdRef.current = selectedRobotId;
+    setFocusedRobotId(selectedRobotId);
+  }, [selectedRobotId]);
 
   useEffect(() => {
     if (logs) {
@@ -650,16 +734,34 @@ export default function IncubatorArena({
 
       // Stable observatory camera: the Vivero should breathe, not pan.
       const breath = Math.sin(timestamp * 0.00055);
-      const camScale = 1.055 + breath * 0.012;
+      const baseCamScale = 1.055 + breath * 0.012;
       const camOffsetX = Math.sin(timestamp * 0.00017) * Math.min(8, width * 0.006);
       const camOffsetY = Math.cos(timestamp * 0.00013) * Math.min(6, height * 0.005);
+      const simRobots = Object.values(simRobotsRef.current) as SimRobot[];
+      const focusedSim = focusedRobotIdRef.current
+        ? simRobots.find(robot => robot.id === focusedRobotIdRef.current) ?? null
+        : null;
+      if (focusedRobotIdRef.current && !focusedSim) {
+        focusedRobotIdRef.current = null;
+        setFocusedRobotId(null);
+      }
+      focusCameraRef.current = updateFocusCamera({
+        camera: focusCameraRef.current.x > 0 && focusCameraRef.current.y > 0 && focusCameraRef.current.zoom > 0
+          ? focusCameraRef.current
+          : createDefaultFocusCamera({ width, height }),
+        viewport: { width, height },
+        target: focusedSim ? { x: focusedSim.x, y: focusedSim.y } : null,
+        normalZoom: baseCamScale,
+        focusZoom: baseCamScale * (width < 720 ? 1.62 : 1.82),
+        smoothing: focusedSim ? 0.1 : 0.08,
+      });
+      const focusCamera = focusCameraRef.current;
 
       ctx.save();
-      ctx.translate(width / 2 + camOffsetX, height / 2 + camOffsetY);
-      ctx.scale(camScale, camScale);
-      ctx.translate(-width / 2, -height / 2);
+      ctx.translate(width / 2 + camOffsetX * (focusedSim ? 0.2 : 1), height / 2 + camOffsetY * (focusedSim ? 0.2 : 1));
+      ctx.scale(focusCamera.zoom, focusCamera.zoom);
+      ctx.translate(-focusCamera.x, -focusCamera.y);
 
-      const simRobots = Object.values(simRobotsRef.current) as SimRobot[];
       drawNoegenesisField(ctx, width, height, timestamp, simRobots, robots);
 
       // Grid de fondo tenue
@@ -700,6 +802,42 @@ export default function IncubatorArena({
       const sparringY = centerY;
       drawNoegenesisLayers(ctx, width, height, timestamp, noegenesis);
       drawMemoryPulses(ctx, width, height, timestamp, memoryPulsesRef.current);
+      drawTrainingSignals(ctx, trainingSignalsRef.current);
+
+      const findClosestTrainingTarget = (robot: SimRobot): SimIntruder | undefined => {
+        let closest: SimIntruder | undefined;
+        let closestDistance = Number.POSITIVE_INFINITY;
+        intruders.forEach(intruder => {
+          if (intruder.hp <= 0) return;
+          const distance = Math.hypot(intruder.x - robot.x, intruder.y - robot.y);
+          if (distance < closestDistance) {
+            closest = intruder;
+            closestDistance = distance;
+          }
+        });
+        return closest;
+      };
+
+      const spawnTrainingShot = (robot: SimRobot, target = findClosestTrainingTarget(robot)) => {
+        projectiles.push(createIncubatorTrainingShot({
+          shooter: {
+            id: robot.id,
+            x: robot.x,
+            y: robot.y,
+            angle: robot.angle,
+            radius: robot.radius,
+            color: robot.color,
+            weaponId: robot.weaponId,
+            weaponType: robot.weaponType,
+          },
+          target: target ? {
+            id: target.id,
+            x: target.x,
+            y: target.y,
+            radius: target.radius,
+          } : undefined,
+        }));
+      };
 
       // Update and draw particles
       for (let i = particles.length - 1; i >= 0; i--) {
@@ -723,78 +861,121 @@ export default function IncubatorArena({
         const p = projectiles[i];
         p.x += p.vx; p.y += p.vy;
         p.life -= 0.05;
+        let hitTrainingTarget = false;
+        for (const intruder of intruders) {
+          const hit = resolveIncubatorProjectileHit(
+            { x: p.x, y: p.y, radius: p.radius, damage: p.damage ?? 0 },
+            { x: intruder.x, y: intruder.y, radius: intruder.radius, hp: intruder.hp },
+          );
+          if (!hit.hit) continue;
+
+          const previousHp = intruder.hp;
+          intruder.hp = hit.nextHp;
+          const signal = createIncubatorTrainingSignal({
+            shooterId: p.ownerId || 'unknown',
+            targetId: intruder.id,
+            previousHp,
+            nextHp: hit.nextHp,
+          });
+          trainingSignalsRef.current.push({
+            id: `${signal.type}-${timestamp}-${trainingSignalsRef.current.length}`,
+            x: intruder.x,
+            y: intruder.y,
+            label: signal.weight >= 0.03 ? 'Ensayo completado' : 'Impacto calibrado',
+            life: 1,
+            color: signal.type === 'simulacrum_neutralized'
+              ? 'rgba(216, 180, 254, ALPHA)'
+              : 'rgba(34, 211, 238, ALPHA)',
+          });
+          trainingSignalsRef.current = trainingSignalsRef.current.slice(-5);
+          hitTrainingTarget = true;
+          particles.push({
+            x: intruder.x,
+            y: intruder.y,
+            vx: (Math.random() - 0.5) * 2.6,
+            vy: (Math.random() - 0.5) * 2.6,
+            life: 0.7,
+            color: p.color,
+            size: Math.random() * 2 + 1,
+          });
+          break;
+        }
+
+        if (hitTrainingTarget) {
+          projectiles.splice(i, 1);
+          continue;
+        }
+
         if (p.life <= 0) {
           projectiles.splice(i, 1);
           continue;
         }
         ctx.globalAlpha = Math.max(0, p.life);
-        ctx.save();
-        ctx.fillStyle = p.color;
-        
-        if (p.weaponType === 'plasma') {
-          ctx.beginPath();
-          ctx.arc(p.x, p.y, p.radius * 1.2, 0, Math.PI * 2);
-          ctx.fill();
-          ctx.fillStyle = '#fff';
-          ctx.beginPath(); ctx.arc(p.x, p.y, p.radius * 0.5, 0, Math.PI * 2); ctx.fill();
-        } else if (p.weaponType === 'gauss') {
-          ctx.translate(p.x, p.y);
-          ctx.rotate(Math.atan2(p.vy, p.vx));
-          ctx.fillRect(-12, -2, 24, 4);
-        } else {
-          ctx.beginPath();
-          ctx.arc(p.x, p.y, p.radius, 0, Math.PI * 2);
-          ctx.fill();
-        }
-        ctx.restore();
+        const weaponType = p.weaponType === 'blaster' || p.weaponType === 'plasma' || p.weaponType === 'gauss'
+          ? p.weaponType
+          : undefined;
+        const visualProjectile: Projectile = {
+          id: `${p.ownerId || 'vivero'}-${p.targetId || 'training'}-${i}`,
+          x: p.x,
+          y: p.y,
+          vx: p.vx,
+          vy: p.vy,
+          damage: p.damage ?? 0,
+          ownerId: p.ownerId || 'vivero',
+          active: true,
+          color: p.color,
+          weaponType,
+          radius: p.radius,
+          life: p.life,
+        };
+        drawFractalProjectileVisual(ctx, visualProjectile);
         ctx.globalAlpha = 1;
       }
 
-      // Process queued events
       while (queuedEventsRef.current.length > 0) {
         const ev = queuedEventsRef.current.shift();
-        if (ev) {
-          const robot = simRobots.find(r => r.classId === ev.robotId);
-          if (robot) {
-            robot.activeEvent = ev.type;
-            robot.eventTimer = 90; // 1.5s active time
+        if (!ev) continue;
 
-            if (ev.type === 'dash') {
-              robot.isDashing = true;
-              robot.vx = Math.cos(robot.angle + Math.PI/2 * (Math.random() > 0.5 ? 1 : -1)) * 8;
-              robot.vy = Math.sin(robot.angle + Math.PI/2 * (Math.random() > 0.5 ? 1 : -1)) * 8;
-            } else if (ev.type === 'shoot') {
-              const shootAngle = robot.angle + (Math.random() - 0.5)*0.2;
-              projectiles.push({
-                x: robot.x + Math.cos(shootAngle)*robot.radius, 
-                y: robot.y + Math.sin(shootAngle)*robot.radius,
-                vx: Math.cos(shootAngle) * 10, vy: Math.sin(shootAngle) * 10,
-                life: 1, color: robot.color, weaponType: robot.weaponType, radius: 4
-              });
-            } else if (ev.type === 'repair') {
-              for(let i=0; i<15; i++) {
-                particles.push({
-                  x: robot.x + (Math.random()-0.5)*robot.radius*3,
-                  y: robot.y + (Math.random()-0.5)*robot.radius*3,
-                  vx: 0, vy: -0.5 - Math.random(),
-                  life: 1.5, color: '#10b981', size: Math.random()*2+1
-                });
-              }
-            } else if (ev.type === 'impact') {
-               for(let i=0; i<10; i++) {
-                 particles.push({
-                    x: robot.x + Math.cos(robot.angle)*robot.radius,
-                    y: robot.y + Math.sin(robot.angle)*robot.radius,
-                    vx: (Math.random()-0.5)*4 - Math.cos(robot.angle)*2,
-                    vy: (Math.random()-0.5)*4 - Math.sin(robot.angle)*2,
-                    life: 0.8, color: '#f59e0b', size: Math.random()*3+1
-                 });
-               }
-            } else if (ev.type === 'panic') {
-                robot.targetX = robot.x + (Math.random()-0.5)*150;
-                robot.targetY = robot.y + (Math.random()-0.5)*150;
-            }
+        const robot = simRobots.find(unit => unit.classId === ev.robotId);
+        if (!robot) continue;
+
+        robot.activeEvent = ev.type;
+        robot.eventTimer = 90;
+
+        if (ev.type === 'dash') {
+          robot.isDashing = true;
+          const side = Math.random() > 0.5 ? 1 : -1;
+          robot.vx = Math.cos(robot.angle + Math.PI / 2 * side) * 8;
+          robot.vy = Math.sin(robot.angle + Math.PI / 2 * side) * 8;
+        } else if (ev.type === 'shoot') {
+          spawnTrainingShot(robot);
+        } else if (ev.type === 'repair') {
+          for (let n = 0; n < 15; n += 1) {
+            particles.push({
+              x: robot.x + (Math.random() - 0.5) * robot.radius * 3,
+              y: robot.y + (Math.random() - 0.5) * robot.radius * 3,
+              vx: 0,
+              vy: -0.5 - Math.random(),
+              life: 1.5,
+              color: '#10b981',
+              size: Math.random() * 2 + 1,
+            });
           }
+        } else if (ev.type === 'impact') {
+          for (let n = 0; n < 10; n += 1) {
+            particles.push({
+              x: robot.x + Math.cos(robot.angle) * robot.radius,
+              y: robot.y + Math.sin(robot.angle) * robot.radius,
+              vx: (Math.random() - 0.5) * 4 - Math.cos(robot.angle) * 2,
+              vy: (Math.random() - 0.5) * 4 - Math.sin(robot.angle) * 2,
+              life: 0.8,
+              color: '#f59e0b',
+              size: Math.random() * 3 + 1,
+            });
+          }
+        } else if (ev.type === 'panic') {
+          robot.targetX = robot.x + (Math.random() - 0.5) * 150;
+          robot.targetY = robot.y + (Math.random() - 0.5) * 150;
         }
       }
 
@@ -823,18 +1004,18 @@ export default function IncubatorArena({
         });
         noegenesis.nextIntruderAt = timestamp + Math.max(
           3500,
-          9000 + Math.random() * 5500 - noegenesis.invasionPressure * 4200
+          9000 + Math.random() * 5500 - noegenesis.invasionPressure * 4200,
         );
       }
 
-      for (let i = intruders.length - 1; i >= 0; i--) {
+      for (let i = intruders.length - 1; i >= 0; i -= 1) {
         const intruder = intruders[i];
         const dxCore = centerX - intruder.x;
         const dyCore = centerY - intruder.y;
         const distCore = Math.hypot(dxCore, dyCore);
 
         if (intruder.hp <= 0) {
-          for (let n = 0; n < 16; n++) {
+          for (let n = 0; n < 16; n += 1) {
             particles.push({
               x: intruder.x,
               y: intruder.y,
@@ -863,23 +1044,11 @@ export default function IncubatorArena({
             intruder.vy = (intruder.vy / currentSpeed) * maxSpeed;
           }
         } else {
-          intruder.breach++;
+          intruder.breach += 1;
           intruder.vx *= 0.86;
           intruder.vy *= 0.86;
           noegenesis.coreIntegrity = clamp(noegenesis.coreIntegrity - (0.00014 + noegenesis.invasionPressure * 0.00008), 0.18, 1);
           noegenesis.breachTimer = 24;
-
-          if (intruder.breach % 8 === 0) {
-            particles.push({
-              x: centerX + (Math.random() - 0.5) * coreRadius,
-              y: centerY + (Math.random() - 0.5) * coreRadius,
-              vx: (Math.random() - 0.5) * 0.8,
-              vy: (Math.random() - 0.5) * 0.8,
-              life: 0.9,
-              color: '#fb7185',
-              size: Math.random() * 2 + 1,
-            });
-          }
         }
 
         intruder.x += intruder.vx;
@@ -919,44 +1088,36 @@ export default function IncubatorArena({
         ctx.fillRect(intruder.x - 14, intruder.y - intruder.radius - 10, 28 * hpPct, 3);
       }
 
-      // Update and draw robots
       simRobots.forEach(r => {
         const robotConfig = robots.find(source => source.id === r.id);
-        r.timer++;
-        
-        // --- BEHAVIOR STATE MANAGEMENT ---
-        r.stateTimer--;
-        
+        if (!robotConfig) return;
+
+        r.timer += 1;
+        r.stateTimer -= 1;
+
         if (r.stateTimer <= 0) {
-          const currentMood = r.mood;
-          const isStalker = r.systemId === 'part_cloak_module';
-          const isMedic   = r.systemId === 'part_nanobot_hive';
           const rand = Math.random();
-          
-          let nextState: BehaviorState = 'IDLE';
+          const isStalker = r.systemId === 'part_cloak_module';
+          const isMedic = r.systemId === 'part_nanobot_hive';
 
-          // PRIORIDAD 1: TRAUMA (El miedo anula los instintos de pieza)
-          if (currentMood === 'TRAUMATIZED' || currentMood === 'PARANOID') {
-            nextState = rand < 0.6 ? 'REPAIR' : 'IDLE';
-          } 
-          // PRIORIDAD 2: INSTINTOS DE PIEZA (Si está calmado o dominante)
-          else if (isStalker) {
-            nextState = rand < 0.7 ? 'PATROL' : 'SPARRING'; // Los acechadores patrullan mucho buscando víctimas
+          if (r.mood === 'TRAUMATIZED' || r.mood === 'PARANOID') {
+            r.behaviorState = rand < 0.6 ? 'REPAIR' : 'IDLE';
+          } else if (isStalker) {
+            r.behaviorState = rand < 0.7 ? 'PATROL' : 'SPARRING';
           } else if (isMedic) {
-            nextState = rand < 0.6 ? 'OBSERVE' : 'WANDER'; // Los médicos socializan o vagan
-          }
-          // PRIORIDAD 3: COMPORTAMIENTO ESTÁNDAR
-          else {
-            if (rand < 0.3) nextState = 'IDLE';
-            else if (rand < 0.6) nextState = 'PATROL';
-            else if (rand < 0.8) nextState = 'OBSERVE';
-            else if (rand < 0.95) nextState = 'SPARRING';
-            else nextState = 'REPAIR';
+            r.behaviorState = rand < 0.6 ? 'OBSERVE' : 'WANDER';
+          } else if (rand < 0.3) {
+            r.behaviorState = 'IDLE';
+          } else if (rand < 0.6) {
+            r.behaviorState = 'PATROL';
+          } else if (rand < 0.8) {
+            r.behaviorState = 'OBSERVE';
+          } else if (rand < 0.95) {
+            r.behaviorState = 'SPARRING';
+          } else {
+            r.behaviorState = 'REPAIR';
           }
 
-          r.behaviorState = nextState;
-
-          // --- INITIALIZE NEW STATE ---
           if (r.behaviorState === 'IDLE') r.stateTimer = 60 * (8 + Math.random() * 12);
           else if (r.behaviorState === 'PATROL') r.stateTimer = 60 * (15 + Math.random() * 25);
           else if (r.behaviorState === 'OBSERVE') r.stateTimer = 60 * (10 + Math.random() * 15);
@@ -964,31 +1125,20 @@ export default function IncubatorArena({
           else if (r.behaviorState === 'SPARRING') r.stateTimer = 60 * (10 + Math.random() * 10);
           else r.stateTimer = 60 * (10 + Math.random() * 10);
 
-          // Modificar duración por humor
-          if (r.mood === 'TRAUMATIZED') r.stateTimer *= 1.5; 
-          if (r.mood === 'AGITATED') r.stateTimer *= 0.5; 
-          
-          // Set target based on Noegenesis layers
-          let clamped = pointInRing(0, innerRadius);
-          if (r.behaviorState === 'IDLE') {
-            clamped = pointInRing(0, coreRadius * 0.9);
-          } else if (r.behaviorState === 'REPAIR') {
-            clamped = pointInRing(coreRadius * 0.15, innerRadius * 0.72);
-          } else if (r.behaviorState === 'OBSERVE') {
-            const isIsolated = r.mood === 'ISOLATED' || r.mood === 'PARANOID';
-            clamped = pointInRing(innerRadius * 0.5, isIsolated ? exteriorRadius * 0.92 : innerRadius * 0.95);
-          } else if (r.behaviorState === 'PATROL') {
-            clamped = pointInRing(innerRadius * 0.92, defenseRadius * 0.98);
-          } else if (r.behaviorState === 'SPARRING') {
-            clamped = pointInRing(defenseRadius * 0.62, defenseRadius * 1.02);
-          } else {
-            clamped = pointInRing(innerRadius * 0.75, exteriorRadius * 0.9);
-          }
-
-          r.targetX = clamped.x;
-          r.targetY = clamped.y;
-          
+          if (r.mood === 'TRAUMATIZED') r.stateTimer *= 1.5;
+          if (r.mood === 'AGITATED') r.stateTimer *= 0.5;
           r.stateMaxTimer = r.stateTimer;
+
+          let target = pointInRing(0, innerRadius);
+          if (r.behaviorState === 'IDLE') target = pointInRing(0, coreRadius * 0.9);
+          else if (r.behaviorState === 'REPAIR') target = pointInRing(coreRadius * 0.15, innerRadius * 0.72);
+          else if (r.behaviorState === 'OBSERVE') target = pointInRing(innerRadius * 0.5, innerRadius * 0.95);
+          else if (r.behaviorState === 'PATROL') target = pointInRing(innerRadius * 0.92, defenseRadius * 0.98);
+          else if (r.behaviorState === 'SPARRING') target = pointInRing(defenseRadius * 0.62, defenseRadius * 1.02);
+          else target = pointInRing(innerRadius * 0.75, exteriorRadius * 0.9);
+
+          r.targetX = target.x;
+          r.targetY = target.y;
         }
 
         let defendingThreat: SimIntruder | undefined;
@@ -996,7 +1146,7 @@ export default function IncubatorArena({
         intruders.forEach(intruder => {
           const distance = Math.hypot(intruder.x - r.x, intruder.y - r.y);
           const distToCore = Math.hypot(intruder.x - centerX, intruder.y - centerY);
-          if (distToCore <= exteriorRadius && distance < defendingThreatDistance) {
+          if (intruder.hp > 0 && distToCore <= exteriorRadius && distance < defendingThreatDistance) {
             defendingThreat = intruder;
             defendingThreatDistance = distance;
           }
@@ -1008,48 +1158,20 @@ export default function IncubatorArena({
           const intercept = clampToArena(
             defendingThreat.x - Math.cos(threatToCore) * 24 + Math.cos(threatToCore + Math.PI / 2) * orbit,
             defendingThreat.y - Math.sin(threatToCore) * 24 + Math.sin(threatToCore + Math.PI / 2) * orbit,
-            r.radius
+            r.radius,
           );
           r.targetX = intercept.x;
           r.targetY = intercept.y;
-        }
 
-        const hasTrait = (t: string) => r.traits.includes(t);
+          if (r.timer % 70 === 0) {
+            spawnTrainingShot(r, defendingThreat);
+          }
 
-        // Distancia al target
-        const dx = r.targetX - r.x;
-        const dy = r.targetY - r.y;
-        const dist = Math.hypot(dx, dy);
-
-        let speedMult = r.behaviorState === 'SPARRING' ? 0.5 : (r.behaviorState === 'PATROL' ? 0.3 : 0.1);
-        let targetAngle = Math.atan2(dy, dx);
-
-        if (defendingThreat && r.behaviorState !== 'REPAIR') {
-          const threatDistance = Math.hypot(defendingThreat.x - r.x, defendingThreat.y - r.y);
-          targetAngle = Math.atan2(defendingThreat.y - r.y, defendingThreat.x - r.x);
-          speedMult = r.movementId === 'part_thrusters' ? 0.78 : 0.62;
-
-          if (threatDistance < r.radius + defendingThreat.radius + 18) {
-            const weaponDamage =
-              r.weaponId === 'part_railgun' ? 0.28 :
-              r.weaponId === 'part_plasma_cannon' ? 0.22 :
-              r.weaponId === 'part_blaster' ? 0.18 :
-              0.14;
-            defendingThreat.hp -= weaponDamage;
+          const contactDamage = getIncubatorContactTrainingDamage(r.weaponId);
+          if (contactDamage > 0 && defendingThreatDistance < r.radius + defendingThreat.radius + 14) {
+            defendingThreat.hp = Math.max(0, defendingThreat.hp - contactDamage);
             r.activeEvent = 'impact';
             r.eventTimer = Math.max(r.eventTimer, 8);
-
-            if (Math.random() < 0.22) {
-              particles.push({
-                x: defendingThreat.x + (Math.random() - 0.5) * defendingThreat.radius,
-                y: defendingThreat.y + (Math.random() - 0.5) * defendingThreat.radius,
-                vx: (Math.random() - 0.5) * 2,
-                vy: (Math.random() - 0.5) * 2,
-                life: 0.45,
-                color: '#facc15',
-                size: Math.random() * 2 + 1,
-              });
-            }
           }
         }
 
@@ -1057,118 +1179,50 @@ export default function IncubatorArena({
         const isCoreWorker = r.systemId === 'part_nanobot_hive' || r.behaviorState === 'REPAIR';
         if (isCoreWorker && distanceToCore < innerRadius * 0.92 && noegenesis.coreIntegrity < 1) {
           noegenesis.coreIntegrity = clamp(noegenesis.coreIntegrity + 0.00115, 0.18, 1);
-          if (Math.random() < 0.08) {
-            particles.push({
-              x: centerX + (Math.random() - 0.5) * coreRadius * 1.4,
-              y: centerY + (Math.random() - 0.5) * coreRadius * 1.4,
-              vx: (Math.random() - 0.5) * 0.6,
-              vy: -0.4 - Math.random() * 0.4,
-              life: 0.8,
-              color: '#34d399',
-              size: Math.random() * 1.8 + 1,
-            });
-          }
         } else if (!defendingThreat && distanceToCore < innerRadius && r.behaviorState === 'IDLE') {
           noegenesis.coreGrowth = clamp(noegenesis.coreGrowth + 0.000035, 0, 1);
         }
-        
-        // Micro-expresividad: Hesitación
-        const isHesitating = r.stateTimer > r.stateMaxTimer - 90; // Pausa de 1.5s al cambiar estado
 
+        const dx = r.targetX - r.x;
+        const dy = r.targetY - r.y;
+        const dist = Math.hypot(dx, dy);
+        let speedMult = r.behaviorState === 'SPARRING' ? 0.5 : r.behaviorState === 'PATROL' ? 0.3 : 0.1;
+        let targetAngle = Math.atan2(dy, dx);
 
+        if (defendingThreat && r.behaviorState !== 'REPAIR') {
+          targetAngle = Math.atan2(defendingThreat.y - r.y, defendingThreat.x - r.x);
+          speedMult = r.movementId === 'part_thrusters' ? 0.78 : 0.62;
+        }
+
+        const isHesitating = r.stateTimer > r.stateMaxTimer - 90;
         if (dist < 20) {
-           if (r.behaviorState === 'IDLE' || r.behaviorState === 'REPAIR' || r.behaviorState === 'OBSERVE') {
-              speedMult = 0; // stop moving
-              targetAngle = r.angle; // keep facing current direction
-              
-              if (r.behaviorState === 'OBSERVE') {
-                // Micro-orientación hacia acción
-                let lookDistX = sparringX;
-                let lookDistY = sparringY;
-                
-                // Si alguien dispara cerca, míralo a él en vez de al centro del ring
-                const recentShot = projectiles[projectiles.length - 1];
-                if (recentShot) {
-                  lookDistX = recentShot.x;
-                  lookDistY = recentShot.y;
-                }
-                targetAngle = Math.atan2(lookDistY - r.y, lookDistX - r.x);
-              }
-            } else if (r.behaviorState === 'PATROL') {
-              const c = pointInRing(innerRadius * 0.92, defenseRadius * 0.98);
-              r.targetX = c.x;
-              r.targetY = c.y;
-           } else if (r.behaviorState === 'SPARRING') {
-             // Terminó un "intercambio" de sparring. Puede aburrirse y salir del estado.
-             if (Math.random() < 0.3) {
-               r.stateTimer = 0; // Forzar salida limpia
-             } else {
-               const c = pointInRing(defenseRadius * 0.62, defenseRadius * 1.02);
-               r.targetX = c.x;
-               r.targetY = c.y;
-             }
-           }
-        }
-        
-        // Perfil de movimiento SPARRING (Entrenamiento ritualizado)
-        if (r.behaviorState === 'SPARRING') {
-           const angleToRing = Math.atan2(sparringY - r.y, sparringX - r.x);
-           if (dist < 60) {
-              // Micro wandering / Strafing: Mantiene la vista en el oponente, avanza o retrocede sutilmente
-              targetAngle = angleToRing + (Math.random() * 0.2 - 0.1);
-              speedMult = 0.15 + Math.sin(r.timer * 0.03) * 0.25; // oscila suavemente
-           } else {
-              // Corre hacia el objetivo, pero "mirando" un poco hacia el centro (orbitando)
-              targetAngle = Math.atan2(dy, dx) * 0.5 + angleToRing * 0.5;
-           }
+          if (r.behaviorState === 'IDLE' || r.behaviorState === 'REPAIR' || r.behaviorState === 'OBSERVE') {
+            speedMult = 0;
+            targetAngle = r.angle;
+          } else if (r.behaviorState === 'PATROL') {
+            const target = pointInRing(innerRadius * 0.92, defenseRadius * 0.98);
+            r.targetX = target.x;
+            r.targetY = target.y;
+          } else if (r.behaviorState === 'SPARRING') {
+            const target = pointInRing(defenseRadius * 0.62, defenseRadius * 1.02);
+            r.targetX = target.x;
+            r.targetY = target.y;
+          }
         }
 
-        // --- SISTEMA NERVIOSO: Prevención de estancamiento conductual ---
-        if (r.speed < 0.05 && r.behaviorState !== 'IDLE' && r.behaviorState !== 'REPAIR' && r.behaviorState !== 'OBSERVE') {
-           r.stagnationTimer++;
-        } else {
-           r.stagnationTimer = 0;
+        if (r.behaviorState === 'SPARRING' && Math.random() < 0.005) {
+          spawnTrainingShot(r);
         }
 
-        // Escape impulse obligatorio si hay estancamiento (parálisis lógica)
-        if (r.stagnationTimer > 60) {
-           // Forzar salida masiva del vector estancado
-           const escapeAngle = Math.random() * Math.PI * 2;
-           const c = clampToArena(r.x + Math.cos(escapeAngle) * 150, r.y + Math.sin(escapeAngle) * 150);
-           r.targetX = c.x;
-           r.targetY = c.y;
-           r.stagnationTimer = 0;
-           
-           // Si estaba haciendo sparring, a veces se aburre después de estancarse
-           if (r.behaviorState === 'SPARRING' && Math.random() < 0.5) {
-             r.stateTimer = 0; 
-           }
-        }
-
-        if (isHesitating && r.behaviorState !== 'SPARRING') {
-          speedMult = 0; // Solo rota hacia el objetivo, pero no avanza aún
-        }
-
-        // Comportamientos por Trait afectan el ritmo sutilmente
-        if (hasTrait('Inestable') && r.behaviorState === 'SPARRING') {
-          if (Math.random() < 0.02) targetAngle += (Math.random() - 0.5) * Math.PI;
-        }
-        if (hasTrait('Dañado') && r.behaviorState !== 'REPAIR' && Math.random() < 0.05) {
+        if ((r.traits.includes('Danado') || r.traits.includes('Dañado')) && r.behaviorState !== 'REPAIR' && Math.random() < 0.05) {
           particles.push({
             x: r.x + (Math.random() - 0.5) * r.radius,
             y: r.y + (Math.random() - 0.5) * r.radius,
-            vx: (Math.random() - 0.5) * 1, vy: (Math.random() - 0.5) * 1,
-            life: 0.5, color: '#f59e0b', size: Math.random() * 2 + 1
-          });
-        }
-        if (r.behaviorState === 'SPARRING' && Math.random() < 0.005) {
-          // Sparring falso
-          const shootAngle = r.angle + (Math.random() - 0.5);
-          projectiles.push({
-            x: r.x + Math.cos(shootAngle)*r.radius, 
-            y: r.y + Math.sin(shootAngle)*r.radius,
-            vx: Math.cos(shootAngle) * 8, vy: Math.sin(shootAngle) * 8,
-            life: 0.8, color: r.color, weaponType: r.weaponType, radius: 3
+            vx: (Math.random() - 0.5) * 1,
+            vy: (Math.random() - 0.5) * 1,
+            life: 0.5,
+            color: '#f59e0b',
+            size: Math.random() * 2 + 1,
           });
         }
 
@@ -1179,31 +1233,27 @@ export default function IncubatorArena({
           r.vx *= 0.9;
           r.vy *= 0.9;
           if (r.speed < 0.5) r.isDashing = false;
-          // Trail
-          particles.push({
-            x: r.x, y: r.y,
-            vx: 0, vy: 0, life: 0.5, color: r.color, size: r.radius * 0.8
-          });
+          particles.push({ x: r.x, y: r.y, vx: 0, vy: 0, life: 0.5, color: r.color, size: r.radius * 0.8 });
         }
 
-        // Movimiento normal con inercia suave (Inercia Conductual)
+        if (isHesitating && r.behaviorState !== 'SPARRING') {
+          speedMult = 0;
+        }
+
         let diff = targetAngle - r.angle;
         while (diff < -Math.PI) diff += Math.PI * 2;
         while (diff > Math.PI) diff -= Math.PI * 2;
-        r.angle += diff * 0.03; // slower rotation
-
-        // Lerp the speed to avoid instant start/stop
+        r.angle += diff * 0.03;
         r.speed += (speedMult - r.speed) * 0.03;
         r.x += Math.cos(r.angle) * r.speed;
         r.y += Math.sin(r.angle) * r.speed;
 
-        // Mantener dentro de bordes más restrictivos (para no salirse del área visible del Vivero)
         if (r.x < padX) r.x = padX;
         if (r.x > width - padX) r.x = width - padX;
         if (r.y < padY) r.y = padY;
         if (r.y > height - padY) r.y = height - padY;
 
-        if (robotConfig?.inheritedMemory) {
+        if (robotConfig.inheritedMemory) {
           const memoryPulse = 0.5 + Math.sin(timestamp * 0.003 + r.timer * 0.03) * 0.5;
           ctx.save();
           ctx.globalCompositeOperation = 'lighter';
@@ -1221,169 +1271,37 @@ export default function IncubatorArena({
           ctx.restore();
         }
 
-        // ============================================
-        // DIBUJAR ROBOT IDÉNTICO A ARENA.TSX
-        // ============================================
-        ctx.save();
-        const isStealth = r.systemId === 'part_cloak_module' && (r.behaviorState === 'PATROL' || r.behaviorState === 'IDLE');
-        if (isStealth) ctx.globalAlpha = 0.2;
-        
-        ctx.translate(r.x, r.y);
-        ctx.rotate(r.angle);
-
-        // Update active event timer
         if (r.activeEvent) {
-          r.eventTimer--;
+          r.eventTimer -= 1;
           if (r.eventTimer <= 0) r.activeEvent = null;
         }
 
-        // Micro-expresividad: Respiración lumínica (Glow)
-        let glowPulse = 1;
-        let glowColor = r.color;
-
-        if (r.behaviorState === 'IDLE') {
-          glowPulse = 0.5 + Math.sin(timestamp * 0.002 + r.timer * 0.05) * 0.2;
-        } else if (r.behaviorState === 'OBSERVE') {
-          glowPulse = 0.3; // Brillo tenue del visor
-        } else if (r.behaviorState === 'REPAIR') {
-          glowPulse = 0.3 + Math.sin(timestamp * 0.005) * 0.2;
-          glowColor = '#10b981'; // Pulsos verdes suaves
-        } else if (r.behaviorState === 'SPARRING') {
-          glowPulse = 0.8 + Math.random() * 0.4; // Chispas
-        } else if (r.behaviorState === 'PATROL') {
-          glowPulse = 0.6 + Math.sin(timestamp * 0.01) * 0.1; // Luz frontal oscilando
-        }
-
-        ctx.shadowBlur = r.activeEvent === 'overheat' ? 25 : (15 * glowPulse);
-        ctx.shadowColor = r.activeEvent === 'overheat' ? '#f97316' : glowColor;
-
-        // 1. Locomotion (Bottom Layer) — idéntico a Arena
-        ctx.fillStyle = '#4B5563';
-        ctx.strokeStyle = '#1F2937';
-        ctx.lineWidth = 1;
-        
-        if (r.locomotionType === 'tracks') {
-          ctx.fillRect(-r.radius, -r.radius - 4, r.radius * 2.2, 5);
-          ctx.strokeRect(-r.radius, -r.radius - 4, r.radius * 2.2, 5);
-          ctx.fillRect(-r.radius, r.radius - 1, r.radius * 2.2, 5);
-          ctx.strokeRect(-r.radius, r.radius - 1, r.radius * 2.2, 5);
-        } else if (r.locomotionType === 'thrusters') {
-          ctx.beginPath();
-          ctx.moveTo(-r.radius - 2, 0);
-          ctx.lineTo(-r.radius - 10, -5);
-          ctx.lineTo(-r.radius - 10, 5);
-          ctx.closePath();
-          ctx.fill();
-          ctx.stroke();
-          if (r.speed > 0.05) {
-            ctx.fillStyle = '#10b981';
-            ctx.beginPath();
-            ctx.moveTo(-r.radius - 10, -3);
-            ctx.lineTo(-r.radius - 20 - Math.random() * 8, 0);
-            ctx.lineTo(-r.radius - 10, 3);
-            ctx.fill();
-          }
-        } else if (r.locomotionType === 'bipedal') {
-          ctx.beginPath();
-          ctx.moveTo(-2, -r.radius);
-          ctx.lineTo(-8, -r.radius - 6);
-          ctx.lineTo(-2, -r.radius - 8);
-          ctx.moveTo(-2, r.radius);
-          ctx.lineTo(-8, r.radius + 6);
-          ctx.lineTo(-2, r.radius + 8);
-          ctx.stroke();
-        }
-
-        // 2. Chassis (Middle Layer)
-        ctx.fillStyle = r.color;
-        ctx.strokeStyle = '#ffffff';
-        ctx.lineWidth = 2;
-
-        let bobOffset = 0;
-        if (r.locomotionType === 'bipedal' && r.speed > 0) {
-          bobOffset = Math.sin(r.timer * 0.1) * 2;
-        }
+        const renderRobot = createFractalRenderRobot(robotConfig, {
+          x: r.x,
+          y: r.y,
+          angle: r.angle,
+          speed: r.speed,
+          isDashing: r.isDashing,
+          proceduralBody: r.proceduralBody,
+          activeEvent: r.activeEvent,
+          eventTimer: r.eventTimer,
+        });
+        const proceduralBody = updateProceduralBody(renderRobot, r.isDashing ? 1.2 : 1);
+        r.proceduralBody = proceduralBody;
+        const fractalPlan = resolveFractalBodyVisualPlan(renderRobot);
+        const fractalBudget = resolveFractalBodyRenderBudget({
+          activeUnitCount: simRobots.length,
+          projectileCount: projectiles.length,
+          particleCount: particles.length,
+          isPlayerUnit: true,
+          isSelected: false,
+        });
 
         ctx.save();
-        ctx.translate(0, bobOffset);
-
-        ctx.beginPath();
-        if (r.chassisType === 'light') {
-          // TRIÁNGULO DARDO — igual que Arena
-          ctx.moveTo(r.radius * 1.5, 0);
-          ctx.lineTo(-r.radius * 0.8, -r.radius * 1.2);
-          ctx.lineTo(-r.radius * 0.4, 0);
-          ctx.lineTo(-r.radius * 0.8, r.radius * 1.2);
-          ctx.closePath();
-        } else if (r.chassisType === 'heavy') {
-          // HEXÁGONO — igual que Arena
-          for (let i = 0; i < 6; i++) {
-            const angle = (Math.PI / 3) * i;
-            const px = Math.cos(angle) * r.radius * 1.4;
-            const py = Math.sin(angle) * r.radius * 1.4;
-            if (i === 0) ctx.moveTo(px, py);
-            else ctx.lineTo(px, py);
-          }
-          ctx.closePath();
-        } else {
-          // OCTÁGONO — igual que Arena (standard/balanced)
-          ctx.moveTo(r.radius, 0);
-          ctx.lineTo(r.radius * 0.5, r.radius * 0.8);
-          ctx.lineTo(-r.radius * 0.5, r.radius * 0.8);
-          ctx.lineTo(-r.radius, 0);
-          ctx.lineTo(-r.radius * 0.5, -r.radius * 0.8);
-          ctx.lineTo(r.radius * 0.5, -r.radius * 0.8);
-          ctx.closePath();
-        }
-        ctx.fill();
-        ctx.stroke();
-
-        ctx.restore(); // end bob offset
-
-        // 3. Weapon (Top Layer) — idéntico a Arena
-        ctx.save();
-        ctx.fillStyle = '#d1d5db';
-        if (r.weaponType === 'blaster') {
-          ctx.fillRect(r.radius * 0.8, -3, 8, 2);
-          ctx.fillRect(r.radius * 0.8, 1, 8, 2);
-        } else if (r.weaponType === 'plasma') {
-          ctx.fillRect(r.radius * 0.5, -4, 6, 8);
-          ctx.fillStyle = '#3B82F6';
-          ctx.fillRect(r.radius * 0.5 + 2, -2, 6, 4);
-        } else if (r.weaponType === 'gauss') {
-          ctx.fillRect(r.radius * 0.4, -1.5, 20, 3);
-        } else {
-          ctx.fillRect(r.radius * 0.5, -2, 10, 4);
-        }
+        const isStealth = r.systemId === 'part_cloak_module' && (r.behaviorState === 'PATROL' || r.behaviorState === 'IDLE');
+        if (isStealth) ctx.globalAlpha = 0.28;
+        drawFractalUnitBody(ctx, renderRobot, proceduralBody, timestamp, fractalPlan, fractalBudget);
         ctx.restore();
-
-        // Aura de simulación pacífica o escudo activo
-        if (r.activeEvent === 'shield') {
-          ctx.fillStyle = 'rgba(6, 182, 212, 0.2)'; // cyan
-          ctx.strokeStyle = 'rgba(6, 182, 212, 0.8)';
-          ctx.beginPath();
-          for (let i = 0; i < 6; i++) {
-            const hexA = (Math.PI / 3) * i;
-            const px = Math.cos(hexA) * r.radius * 1.8;
-            const py = Math.sin(hexA) * r.radius * 1.8;
-            if (i === 0) ctx.moveTo(px, py);
-            else ctx.lineTo(px, py);
-          }
-          ctx.closePath();
-          ctx.fill();
-          ctx.stroke();
-        } else {
-          ctx.fillStyle = 'rgba(255, 255, 255, 0.1)';
-          ctx.beginPath(); ctx.arc(0, 0, r.radius * 1.5, 0, Math.PI * 2); ctx.fill();
-        }
-
-        ctx.restore(); // end robot translation
-        
-        // Draw Behavior State Text
-        ctx.fillStyle = 'rgba(255, 255, 255, 0.4)';
-        ctx.font = '8px monospace';
-        ctx.textAlign = 'center';
-        ctx.fillText(`[${r.behaviorState}]`, r.x, r.y + r.radius + 15);
       });
 
       ctx.restore(); // end camera transformation
@@ -1419,7 +1337,34 @@ export default function IncubatorArena({
   return (
     <canvas 
       ref={canvasRef} 
-      className="absolute inset-0 w-full h-full opacity-60 pointer-events-none mix-blend-screen"
+      onClick={(event) => {
+        const canvas = canvasRef.current;
+        if (!canvas) return;
+        const rect = canvas.getBoundingClientRect();
+        const screenPoint = {
+          x: (event.clientX - rect.left) * (canvas.width / Math.max(1, rect.width)),
+          y: (event.clientY - rect.top) * (canvas.height / Math.max(1, rect.height)),
+        };
+        const worldPoint = screenToWorldPoint({
+          screen: screenPoint,
+          viewport: { width: canvas.width, height: canvas.height },
+          camera: focusCameraRef.current.zoom > 0
+            && focusCameraRef.current.x > 0
+            && focusCameraRef.current.y > 0
+            ? focusCameraRef.current
+            : createDefaultFocusCamera({ width: canvas.width, height: canvas.height }),
+        });
+        const clickedUnit = findFocusableUnitAt({
+          point: worldPoint,
+          units: Object.values(simRobotsRef.current) as SimRobot[],
+          hitScale: 2.6,
+        });
+        const nextFocusedId = resolveNextFocusedUnitId(focusedRobotIdRef.current, clickedUnit?.id ?? null);
+        focusedRobotIdRef.current = nextFocusedId;
+        setFocusedRobotId(nextFocusedId);
+        onSelectRobotRef.current?.(nextFocusedId ?? clickedUnit?.id ?? null);
+      }}
+      className={`absolute inset-0 w-full h-full opacity-60 mix-blend-screen ${focusedRobotId ? 'cursor-zoom-out' : 'cursor-zoom-in'}`}
     />
   );
 }

@@ -63,6 +63,63 @@ export function getProjectileVisualProfile(projectile: Projectile): ProjectileVi
   const family = offensiveFamilyFor(projectile);
   const palette = familyPalette(family, projectile.color);
   const radius = Math.max(1, projectile.radius || 3);
+  const behavior = projectile.projectileBehavior?.kind;
+
+  if (behavior === 'homing_explosive') {
+    return {
+      family,
+      geometry: 'tri_cluster',
+      color: '#f97316',
+      accent: '#a7f3d0',
+      coreRadius: Math.max(8, radius * 1.25),
+      length: Math.max(32, radius * 5.1),
+      width: Math.max(13, radius * 1.42),
+      glow: 26,
+      trailDecay: 0.046,
+    };
+  }
+
+  if (behavior === 'beam') {
+    return {
+      family,
+      geometry: 'tri_beam',
+      color: '#a78bfa',
+      accent: '#f0abfc',
+      coreRadius: Math.max(3, radius * 0.75),
+      length: Math.max(48, radius * 10),
+      width: Math.max(4, radius * 0.82),
+      glow: 22,
+      trailDecay: 0.052,
+    };
+  }
+
+  if (behavior === 'homing') {
+    return {
+      family,
+      geometry: 'tri_spear',
+      color: '#22d3ee',
+      accent: '#a7f3d0',
+      coreRadius: Math.max(3, radius * 0.82),
+      length: Math.max(30, radius * 7.2),
+      width: Math.max(3, radius * 0.72),
+      glow: 16,
+      trailDecay: 0.06,
+    };
+  }
+
+  if (behavior === 'explosive') {
+    return {
+      family,
+      geometry: 'tri_cluster',
+      color: '#fb923c',
+      accent: '#fed7aa',
+      coreRadius: Math.max(8, radius * 1.35),
+      length: Math.max(26, radius * 4.4),
+      width: Math.max(14, radius * 1.55),
+      glow: 24,
+      trailDecay: 0.048,
+    };
+  }
 
   switch (family) {
     case 'plasma':

@@ -3,6 +3,7 @@ import { describe, it } from 'node:test';
 import type { AbilityContextSnapshot, RobotState } from '../types';
 import { getAbilityPoolForLoadout } from './AbilityPool';
 import { planAbilityDoctrineAction, confirmDoctrineSignal } from './AbilityDoctrinePlanner';
+import { recordDoctrineOutcome, resetDoctrineLearningMemory } from './DoctrineLearningEngine';
 
 function makeRobot(overrides: Partial<RobotState> = {}): RobotState {
   return {
@@ -363,5 +364,43 @@ describe('AbilityDoctrinePlanner', () => {
     confirmDoctrineSignal(robot, finishPlan!.pendingSignal);
     assert.equal((robot as any).__lastAbilityDoctrineSignal?.phase, 'finish');
     assert.equal(robot.abilityDoctrineIntent, undefined);
+  });
+
+  it('uses learned doctrine memory as a bounded tiebreaker between viable synergies', () => {
+    resetDoctrineLearningMemory();
+
+    const robot = makeRobot({
+      classId: 'stalker',
+      soulId: 'S-TACTIC',
+      lineageId: 'L-NOX',
+    });
+    const pool = getAbilityPoolForLoadout([
+      'gravity_well',
+      'kinetic_burst',
+      'thermal_camo',
+      'quantum_leap',
+    ]);
+    const ctx = makeContext({
+      enemyCount: 3,
+      avgEnemyDist: 280,
+      targetBehindWall: true,
+      isPinned: false,
+    });
+
+    recordDoctrineOutcome(robot, 'protocolo_emboscada', 'synergy_triggered', 1000);
+    recordDoctrineOutcome(robot, 'protocolo_emboscada', 'synergy_triggered', 1600);
+
+    const plan = planAbilityDoctrineAction({
+      robot,
+      abilityPool: pool,
+      abilityContext: ctx,
+      cooldowns: {},
+      now: 2400,
+    });
+
+    assert.equal(plan?.synergyId, 'protocolo_emboscada');
+    assert.equal(plan?.ability.id, 'thermal_camo');
+
+    resetDoctrineLearningMemory();
   });
 });

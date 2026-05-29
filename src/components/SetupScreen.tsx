@@ -18,15 +18,32 @@ import IncubatorArena from './IncubatorArena';
 import PartsSelectorModal from './PartsSelectorModal';
 import { PARTS_DB } from '../data/partsData';
 import { applyPartsToConfig, normalizePartId } from '../utils/buildRobot';
-import { cycleWeaponTarjet, getWeaponReadout, installWeaponTarjet, getCompatibleTarjetsForFrame, resolveWeaponFrame, WEAPON_TARJETS } from '../game/WeaponTarjetEngine';
+import { readDoctrineReadoutForClass, type DoctrineSignalReadout } from '../ai/DoctrineReadout';
+import {
+  cycleWeaponTarjet,
+  getWeaponReadout,
+  installWeaponTarjet,
+  getCompatibleTarjetsForFrame,
+  resolveWeaponFrame,
+  upgradeWeaponTarjetLevel,
+  WEAPON_TARJETS,
+} from '../game/WeaponTarjetEngine';
 import {
   DeploymentSlotId,
   normalizeDeploymentSlots,
   readBrowserDeploymentSlots,
   writeDeploymentSlots,
 } from '../utils/deploymentSlots';
+import { ComboSynthesizer } from '../ai/ComboSynthesizer';
+import type { ComboTacticalContext } from '../ai/ComboContextMemory';
+import {
+  COMBO_DOCTRINE_DIRECTIVE_LABELS,
+  setComboDoctrineDirective,
+  type ComboDoctrineDirectiveMode,
+} from '../ai/DoctrineDirectiveEngine';
 import { NoegenesisMemoryEngine } from '../systems/noegenesis/NoegenesisMemoryEngine';
 import { FractalInheritanceEngine } from '../systems/noegenesis/FractalInheritanceEngine';
+import type { AIReactionWeights, ComboDefinition } from '../types';
 import type {
   ConsciousnessFragment,
   FractalStabilityReport,
@@ -55,6 +72,7 @@ interface RobotBuild {
 
 const MAX_DEPLOYMENT_SLOTS = 5;
 const VIVERO_RELEASED_KEY = 'vivero_released_units';
+const DOCTRINE_DIRECTIVE_MODES: ComboDoctrineDirectiveMode[] = ['auto', 'prefer', 'avoid'];
 type ViveroPanel = 'units' | 'pool' | 'unit' | 'deploy' | null;
 
 interface NoegenesisViveroSignal {
@@ -133,6 +151,7 @@ export default function SetupScreen({
   const [sutureFeedback, setSutureFeedback] = useState<'anchored' | 'sedated' | null>(null);
   const [activeTarjetSlotIndex, setActiveTarjetSlotIndex] = useState<number | null>(null);
   const [activeTarjetCategory, setActiveTarjetCategory] = useState<WeaponTarjetKind>('payload');
+  const [doctrineEditorVersion, setDoctrineEditorVersion] = useState(0);
   const logEndRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
@@ -537,7 +556,116 @@ export default function SetupScreen({
     setActiveViveroPanel('unit');
     setActiveTarjetSlotIndex(null);
   };
+
+  const handleUpgradeWeaponTarjet = (tarjetId: WeaponTarjetId) => {
+    if (!selectedRobot || !selectedWeaponPreview) return;
+
+    const result = upgradeWeaponTarjetLevel(selectedWeaponPreview, tarjetId, dataShards);
+    if (!result.ok) {
+      if (result.reason === 'insufficient_data') {
+        alert(`Fragmentos insuficientes. Faltan ${Math.max(0, result.cost - dataShards).toLocaleString()} Datos.`);
+      } else if (result.reason === 'max_level') {
+        alert('Este Tarjet ya esta estabilizado al maximo.');
+      }
+      return;
+    }
+
+    const updated = applyPartsToConfig(result.config);
+    onSaveCustomConfig(updated, result.cost);
+    setBuild(null);
+    setActiveViveroPanel('unit');
+  };
+
+  const handleSetDoctrineDirective = (
+    comboId: string,
+    context: ComboTacticalContext,
+    mode: ComboDoctrineDirectiveMode,
+  ) => {
+    if (!selectedRobot || typeof localStorage === 'undefined') return;
+
+    const key = `brain_${selectedRobot.classId}_matrix`;
+    const baseWeights: AIReactionWeights = {
+      bestDodgeDistance: 120,
+      bestShieldDuration: 60,
+      panicLevel: 0,
+      reactionThreshold: 30,
+      abilityLearnedWeights: {},
+      comboContextWeights: {},
+      comboDoctrineDirectives: {},
+      aggressiveness: 0.5,
+      evasion: 0.5,
+    };
+
+    try {
+      const raw = localStorage.getItem(key);
+      const stored = raw ? JSON.parse(raw) as Partial<AIReactionWeights> : {};
+      const nextWeights: AIReactionWeights = {
+        ...baseWeights,
+        ...stored,
+        abilityLearnedWeights: stored.abilityLearnedWeights || {},
+        comboContextWeights: stored.comboContextWeights || {},
+        comboDoctrineDirectives: stored.comboDoctrineDirectives || {},
+      };
+
+      setComboDoctrineDirective(nextWeights, comboId, context, mode);
+      localStorage.setItem(key, JSON.stringify(nextWeights));
+      setDoctrineEditorVersion(version => version + 1);
+    } catch {
+      const nextWeights = { ...baseWeights };
+      setComboDoctrineDirective(nextWeights, comboId, context, mode);
+      localStorage.setItem(key, JSON.stringify(nextWeights));
+      setDoctrineEditorVersion(version => version + 1);
+    }
+  };
   const selectedObservation = selectedRobot ? getUnitObservation(selectedRobot, selectedIdentity) : '';
+  const selectedCombos = useMemo(() => {
+    if (!selectedRobot) return [];
+
+    const directCombos = ((selectedRobot as RobotConfig & { combos?: ComboDefinition[] }).combos ?? []);
+    let storedCombos: ComboDefinition[] = [];
+
+    try {
+      storedCombos = ComboSynthesizer.loadRegistry(selectedRobot.classId, selectedRobot);
+    } catch {
+      storedCombos = [];
+    }
+
+    const comboById = [...storedCombos, ...directCombos].reduce<Record<string, ComboDefinition>>((combos, combo) => {
+      if (combo.id) combos[combo.id] = combo;
+      return combos;
+    }, {});
+
+    return Object.values(comboById);
+  }, [selectedRobot]);
+  const selectedComboNames = useMemo(() => {
+    return selectedCombos.reduce<Record<string, string>>((names, combo) => {
+      if (combo.id && combo.name) names[combo.id] = combo.name;
+      return names;
+    }, {});
+  }, [selectedCombos]);
+  const selectedDoctrineReadout = useMemo(
+    () => selectedRobot ? readDoctrineReadoutForClass(selectedRobot.classId, undefined, {
+      comboNames: selectedComboNames,
+      availableCombos: selectedCombos,
+      maxSignals: 9,
+    }) : null,
+    [selectedRobot, selectedComboNames, selectedCombos, doctrineEditorVersion],
+  );
+  const selectedDoctrineSignalGroups = useMemo(() => {
+    const groups = new Map<string, { comboId: string; comboName: string; signals: DoctrineSignalReadout[] }>();
+
+    for (const signal of selectedDoctrineReadout?.signals ?? []) {
+      const group = groups.get(signal.comboId) ?? {
+        comboId: signal.comboId,
+        comboName: signal.comboName,
+        signals: [],
+      };
+      group.signals.push(signal);
+      groups.set(signal.comboId, group);
+    }
+
+    return Array.from(groups.values());
+  }, [selectedDoctrineReadout]);
   const selectedSoulId = selectedRobot?.soulId || 'S-pendiente';
   const selectedLineageId = selectedRobot?.lineageId || 'L-pendiente';
   const selectedBodyId = selectedRobot?.bodyId || 'CHS-pendiente';
@@ -646,6 +774,11 @@ export default function SetupScreen({
           logs={viveroLogs}
           noegenesisEvent={noegenesisSignal.event}
           genesisReconstruction={noegenesisSignal.reconstruction}
+          selectedRobotId={selectedRobotId}
+          onSelectRobot={(id) => {
+            setSelectedRobotId(id);
+            if (id) setActiveViveroPanel('unit');
+          }}
         />
         <div className="pointer-events-none absolute inset-0 bg-[radial-gradient(circle_at_center,transparent_0%,rgba(2,6,23,0.10)_54%,rgba(2,6,23,0.72)_100%)]" />
       </div>
@@ -820,6 +953,14 @@ export default function SetupScreen({
               <div className="flex-1 overflow-y-auto p-4 custom-scrollbar">
                 {activeViveroPanel === 'units' && (
                   <div className="flex min-h-full flex-col gap-3">
+                    <div className="border border-cyan-500/15 bg-cyan-500/5 p-3">
+                      <div className="text-[9px] font-black uppercase tracking-[0.2em] text-cyan-300">
+                        Configuracion de sujetos
+                      </div>
+                      <div className="mt-1 text-[10px] font-mono uppercase leading-relaxed text-slate-400">
+                        Toca una unidad para abrir su ficha completa: doctrina, arma, memoria y ensamblaje usan el mismo HUD.
+                      </div>
+                    </div>
                     <div className="space-y-2">
                       {customConfigs.map(robot => {
                         const ident = identities[robot.classId];
@@ -844,6 +985,7 @@ export default function SetupScreen({
                                   movimiento: normalizePartId(robot.parts?.movement) || ''
                                 }
                               });
+                              setActiveViveroPanel('unit');
                             }}
                             className={`w-full border p-3 text-left transition ${
                               isSelected
@@ -864,8 +1006,12 @@ export default function SetupScreen({
                                   {assignedSlotIndex >= 0 && <span className="text-cyan-300">S{assignedSlotIndex + 1}</span>}
                                   {isReleasedInVivero && <span className="text-emerald-300">Vivero</span>}
                                   {robot.inheritedMemory && <span className="text-fuchsia-300">Memoria</span>}
+                                  <span className="text-violet-300">Doctrina</span>
                                 </div>
                               </div>
+                              <span className="hidden shrink-0 border border-violet-500/25 px-2 py-1 text-[8px] font-black uppercase text-violet-300 sm:inline-flex">
+                                Configurar
+                              </span>
                               <button
                                 onClick={(event) => {
                                   event.stopPropagation();
@@ -1065,6 +1211,119 @@ export default function SetupScreen({
                               </div>
                             </div>
 
+                            <div className="border border-violet-400/20 bg-violet-500/5 p-3">
+                              <div className="flex items-center justify-between gap-3">
+                                <div className="flex items-center gap-2 text-[9px] font-black uppercase tracking-[0.2em] text-violet-300">
+                                  <Cpu size={13} />
+                                  Nucleo Doctrinal
+                                </div>
+                                <span className="text-[9px] font-mono uppercase text-slate-500">
+                                  {selectedDoctrineReadout?.hasSignals
+                                    ? 'memoria activa'
+                                    : selectedDoctrineReadout?.hasEditableSignals
+                                      ? 'entrenamiento'
+                                      : 'sin patron'}
+                                </span>
+                              </div>
+                              <div className="mt-2 text-[10px] font-mono text-slate-400">
+                                {selectedDoctrineReadout?.summary || 'Sin doctrina consolidada'}
+                              </div>
+                              <div className="mt-3 grid gap-2 sm:grid-cols-3">
+                                {(selectedDoctrineReadout?.contexts || []).map(context => {
+                                  const tone =
+                                    context.polarity === 'trusted' ? 'border-emerald-400/25 bg-emerald-500/10 text-emerald-200' :
+                                    context.polarity === 'penalized' ? 'border-rose-400/25 bg-rose-500/10 text-rose-200' :
+                                    'border-slate-500/15 bg-slate-950/45 text-slate-400';
+                                  return (
+                                    <div key={context.context} className={`border p-2 ${tone}`}>
+                                      <div className="flex items-center justify-between gap-2 text-[9px] font-black uppercase">
+                                        <span>{context.label}</span>
+                                        <span>{context.confidencePercent > 0 ? `${context.confidencePercent}%` : 'sin senal'}</span>
+                                      </div>
+                                      <div className="mt-1 text-[8px] font-mono uppercase tracking-[0.14em] opacity-80">
+                                        {context.polarityLabel}
+                                      </div>
+                                      <div className="mt-1 h-1 overflow-hidden bg-black/35">
+                                        <div
+                                          className={`h-full ${
+                                            context.polarity === 'trusted' ? 'bg-emerald-300' :
+                                            context.polarity === 'penalized' ? 'bg-rose-300' :
+                                            'bg-slate-500'
+                                          }`}
+                                          style={{ width: `${context.confidencePercent}%` }}
+                                        />
+                                      </div>
+                                    </div>
+                                  );
+                                })}
+                              </div>
+                              {selectedDoctrineReadout?.hasEditableSignals && selectedDoctrineReadout.signals.length > 0 ? (
+                                <div className="mt-3 grid gap-2">
+                                  {selectedDoctrineSignalGroups.map(group => (
+                                    <div key={group.comboId} className="border border-white/10 bg-black/35 px-2 py-2">
+                                      <div className="flex items-center justify-between gap-2 border-b border-white/10 pb-1.5">
+                                        <span className="truncate text-[9px] font-mono uppercase text-slate-300">
+                                          {group.comboName}
+                                        </span>
+                                        <span className="shrink-0 text-[8px] font-black uppercase text-violet-300">
+                                          {group.signals.length} contexto{group.signals.length === 1 ? '' : 's'}
+                                        </span>
+                                      </div>
+                                      <div className="mt-2 grid gap-2">
+                                        {group.signals.map(signal => (
+                                          <div key={`${signal.comboId}-${signal.context}`} className="grid gap-1.5 border border-white/5 bg-slate-950/45 p-1.5">
+                                            <div className="flex items-center justify-between gap-2">
+                                              <span className="text-[8px] font-black uppercase tracking-[0.14em] text-slate-400">
+                                                {signal.label}
+                                              </span>
+                                              <span className={`shrink-0 text-[8px] font-black uppercase ${
+                                                signal.polarity === 'trusted' ? 'text-emerald-300' :
+                                                signal.polarity === 'penalized' ? 'text-rose-300' :
+                                                'text-slate-500'
+                                              }`}>
+                                                {signal.source === 'available'
+                                                  ? 'Sin memoria'
+                                                  : `${signal.polarityLabel} ${signal.confidencePercent}%`}
+                                              </span>
+                                            </div>
+                                            <div className="grid grid-cols-3 gap-1">
+                                              {DOCTRINE_DIRECTIVE_MODES.map(mode => {
+                                                const isActive = signal.directiveMode === mode;
+                                                const modeTone =
+                                                  mode === 'prefer' ? 'border-emerald-400/25 text-emerald-200' :
+                                                  mode === 'avoid' ? 'border-rose-400/25 text-rose-200' :
+                                                  'border-slate-500/25 text-slate-300';
+                                                const activeTone =
+                                                  mode === 'prefer' ? 'bg-emerald-400/20' :
+                                                  mode === 'avoid' ? 'bg-rose-400/20' :
+                                                  'bg-cyan-400/15';
+                                                return (
+                                                  <button
+                                                    key={mode}
+                                                    type="button"
+                                                    onClick={() => handleSetDoctrineDirective(signal.comboId, signal.context, mode)}
+                                                    className={`border px-2 py-1 text-[8px] font-black uppercase tracking-[0.12em] transition ${modeTone} ${
+                                                      isActive ? activeTone : 'bg-black/20 opacity-65 hover:opacity-100'
+                                                    }`}
+                                                  >
+                                                    {COMBO_DOCTRINE_DIRECTIVE_LABELS[mode]}
+                                                  </button>
+                                                );
+                                              })}
+                                            </div>
+                                          </div>
+                                        ))}
+                                      </div>
+                                    </div>
+                                  ))}
+                                </div>
+                              ) : (
+                                <div className="mt-3 border border-slate-500/15 bg-black/35 p-2 text-[10px] font-mono uppercase leading-relaxed text-slate-500">
+                                  Sin patrones activos. Equipa o estabiliza combos para abrir entrenamiento doctrinal.
+                                </div>
+                              )}
+                            </div>
+
                             {selectedRobot.inheritedMemory && (
                               <div className="border border-fuchsia-500/20 bg-fuchsia-500/5 p-3">
                                 <div className="text-[9px] font-black uppercase tracking-[0.2em] text-fuchsia-300">
@@ -1106,11 +1365,43 @@ export default function SetupScreen({
                                           S{index + 1} / {tarjet.name}
                                         </span>
                                         <span className="shrink-0 text-[8px] font-mono uppercase text-slate-500">
-                                          {tarjet.kind}
+                                          {tarjet.kind} / NV {tarjet.level}
                                         </span>
                                       </div>
                                       <div className="mt-1 line-clamp-2 text-[10px] font-mono leading-snug text-slate-400">
                                         {tarjet.description}
+                                      </div>
+                                      <div className="mt-2 grid gap-2 sm:grid-cols-2">
+                                        <div className="border border-amber-300/10 bg-black/30 p-2">
+                                          <div className="text-[8px] font-black uppercase text-amber-300/70">
+                                            Actual
+                                          </div>
+                                          <div className="mt-1 flex flex-wrap gap-1">
+                                            {tarjet.currentUpgradeEffects.map(effect => (
+                                              <span
+                                                key={`current-${tarjet.id}-${effect}`}
+                                                className="border border-white/10 bg-slate-950/70 px-1.5 py-0.5 text-[8px] font-mono uppercase text-slate-300"
+                                              >
+                                                {effect}
+                                              </span>
+                                            ))}
+                                          </div>
+                                        </div>
+                                        <div className="border border-cyan-300/10 bg-cyan-500/5 p-2">
+                                          <div className="text-[8px] font-black uppercase text-cyan-300/70">
+                                            Siguiente
+                                          </div>
+                                          <div className="mt-1 flex flex-wrap gap-1">
+                                            {tarjet.nextUpgradeEffects.map(effect => (
+                                              <span
+                                                key={`next-${tarjet.id}-${effect}`}
+                                                className="border border-cyan-300/10 bg-black/40 px-1.5 py-0.5 text-[8px] font-mono uppercase text-cyan-100/80"
+                                              >
+                                                {effect}
+                                              </span>
+                                            ))}
+                                          </div>
+                                        </div>
                                       </div>
                                       <div className="mt-2 flex gap-1.5">
                                         <button
@@ -1133,6 +1424,23 @@ export default function SetupScreen({
                                           <RotateCw size={10} />
                                         </button>
                                       </div>
+                                      <button
+                                        type="button"
+                                        onClick={() => handleUpgradeWeaponTarjet(tarjet.id)}
+                                        disabled={tarjet.nextUpgradeCost === null || dataShards < tarjet.nextUpgradeCost}
+                                        className={`mt-2 flex w-full items-center justify-between gap-2 border px-2 py-1.5 text-[9px] font-black uppercase tracking-[0.12em] transition ${
+                                          tarjet.nextUpgradeCost === null
+                                            ? 'cursor-not-allowed border-emerald-400/20 bg-emerald-500/10 text-emerald-200/70'
+                                            : dataShards >= tarjet.nextUpgradeCost
+                                              ? 'border-amber-300/35 bg-amber-400/10 text-amber-100 hover:border-amber-200 hover:bg-amber-300/20'
+                                              : 'cursor-not-allowed border-white/10 bg-black/25 text-slate-600'
+                                        }`}
+                                      >
+                                        <span>{tarjet.nextUpgradeCost === null ? 'Maximo' : 'Mejorar Tarjet'}</span>
+                                        <span className="font-mono">
+                                          {tarjet.nextUpgradeCost === null ? `NV ${tarjet.level}` : `${tarjet.nextUpgradeCost.toLocaleString()} Datos`}
+                                        </span>
+                                      </button>
                                     </div>
                                   ))
                                 ) : (

@@ -30,6 +30,7 @@ export interface FirePatternShot {
   life: number;
   weaponType?: WeaponType;
   pierces?: number;
+  projectileBehavior?: Projectile['projectileBehavior'];
   delayFrames: number;
   laneIndex: number;
   burstIndex: number;
@@ -168,6 +169,7 @@ export function buildFirePatternShots(input: FirePatternShotInput): FirePatternS
         life,
         weaponType: shooter.weaponType,
         pierces: pierces || undefined,
+        projectileBehavior: pattern.projectileBehavior ? { ...pattern.projectileBehavior } : undefined,
         delayFrames: resolveDelayFrames(burstIndex, cadence),
         laneIndex,
         burstIndex,

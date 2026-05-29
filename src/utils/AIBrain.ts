@@ -1,5 +1,12 @@
 import { NaturalScience, triggerVampireHeal, triggerBerserkerCascade, tickEntropicDrift } from '../ai/NaturalScience';
-import { LogicChain, AIReactionWeights, ThreatAnalysis, ActionMemory, Projectile, RobotState, ComboDefinition } from '../types';
+import {
+  getComboContextBias,
+  recordComboContextOutcome,
+  resolveComboContextFromLiveState,
+  resolveComboContextFromSnapshot,
+} from '../ai/ComboContextMemory';
+import { getComboDoctrineBias } from '../ai/DoctrineDirectiveEngine';
+import { LogicChain, AIReactionWeights, ThreatAnalysis, ActionMemory, Projectile, RobotState, ComboDefinition, ComboLearningOutcome } from '../types';
 
 export class AIBrain {
   public weights: AIReactionWeights;
@@ -14,6 +21,8 @@ export class AIBrain {
     panicLevel: 0, // 0 to 1
     reactionThreshold: 30, // frames (0.5s at 60fps)
     abilityLearnedWeights: {}, // Initialize
+    comboContextWeights: {},
+    comboDoctrineDirectives: {},
     aggressiveness: 0.5,
     evasion: 0.5
   };
@@ -107,6 +116,7 @@ export class AIBrain {
     const mostImminentThreat = threats.length > 0 ? threats[0] : null;
     const isUnderThreat = mostImminentThreat && mostImminentThreat.ttc <= this.weights.reactionThreshold;
     const isLowHealth = (robot.currentHealth / robot.health) < 0.3;
+    const tacticalContext = resolveComboContextFromLiveState(robot, threats);
 
     // Set global mood for visualization
     robot.currentMood = this.currentMood;
@@ -133,8 +143,10 @@ export class AIBrain {
 
       // ComboScore formula: Context + Learning - Risk
       const normalizedLearning = (combo.learnedWeight || 0) / 100;
+      const contextualLearning = getComboContextBias(this.weights, combo.id, tacticalContext);
+      const directiveLearning = getComboDoctrineBias(this.weights, combo.id, tacticalContext);
       
-      let rawScore = (contextMatch * (1 + (combo.synergyScore || 0))) + (normalizedLearning * 2.0) - (combo.totalOvrCost * riskPenalty);
+      let rawScore = (contextMatch * (1 + (combo.synergyScore || 0))) + (normalizedLearning * 2.0) + contextualLearning + directiveLearning - (combo.totalOvrCost * riskPenalty);
       
       // === CONTEXTUAL ENTROPY (Adaptive Exploration & Pseudo-emotion) ===
       
@@ -294,7 +306,7 @@ export class AIBrain {
     this.currentMood = Math.max(-1, Math.min(1, this.currentMood + limitedShift));
   }
 
-  public evaluateComboResult(robot: RobotState, comboId: string, result: 'kill' | 'evade' | 'interrupted' | 'waste' | 'lethal') {
+  public evaluateComboResult(robot: RobotState, comboId: string, result: ComboLearningOutcome) {
     if (!robot.combos) return;
     const combo = robot.combos.find(c => c.id === comboId);
     if (!combo) return;
@@ -302,12 +314,18 @@ export class AIBrain {
     let reward = 0;
     if (result === 'kill') reward = 20;
     else if (result === 'evade') reward = 15;
+    else if (result === 'completed') reward = 6;
     else if (result === 'interrupted') reward = -10;
     else if (result === 'waste') reward = -5;
     else if (result === 'lethal') reward = -15;
 
     // Shift mood based on the outcome
     this.updateMood(reward * 0.01);
+
+    if (robot.comboState?.learningSnapshot) {
+      const context = resolveComboContextFromSnapshot(robot.comboState.learningSnapshot);
+      recordComboContextOutcome(this.weights, comboId, context, result);
+    }
 
     // Apply learning rate
     const lr = 0.5;

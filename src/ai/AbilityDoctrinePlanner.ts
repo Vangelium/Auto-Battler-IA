@@ -2,6 +2,7 @@ import { ABILITY_SYNERGIES, DEFAULT_SYNERGY_WINDOW_MS } from '../data/abilitySyn
 import type { AbilitySynergyDefinition } from '../data/abilitySynergies';
 import type { AbilityContextSnapshot, BaseAbility, RobotState } from '../types';
 import { DoctrineEventBus } from '../game/DoctrineEventBus';
+import { getDoctrineLearningBias, recordDoctrineOutcome } from './DoctrineLearningEngine';
 
 export type AbilityDoctrinePhase = 'prepare' | 'finish';
 
@@ -61,6 +62,13 @@ export function confirmDoctrineSignal(
     phase: signal.phase === 'finish' ? 'finish' : 'prepare',
     reason: signal.doctrineLabel,
   });
+
+  recordDoctrineOutcome(
+    robot,
+    signal.synergyId,
+    signal.phase === 'finish' ? 'finisher_confirmed' : 'setup_confirmed',
+    signal.at,
+  );
 }
 
 // ─── Helpers internos ─────────────────────────────────────────────────────────
@@ -77,6 +85,7 @@ function canUseAbility(
 function scoreSynergy(
   synergy: AbilitySynergyDefinition,
   context: AbilityContextSnapshot,
+  robot?: RobotState,
 ): number {
   let score = 0.1;
 
@@ -98,7 +107,8 @@ function scoreSynergy(
     if (context.ovrPercent >= 0.55) score += 0.26;
   }
 
-  return Math.min(1, score);
+  const learnedBias = robot ? getDoctrineLearningBias(robot, synergy.id) : 0;
+  return Math.max(0, Math.min(1, score + learnedBias));
 }
 
 function findAbility(
@@ -141,6 +151,7 @@ export function planAbilityDoctrineAction(
 
   // ── Expirar ventana vencida ──────────────────────────────────────────────
   if (robot.abilityDoctrineIntent && robot.abilityDoctrineIntent.expiresAt <= now) {
+    recordDoctrineOutcome(robot, robot.abilityDoctrineIntent.synergyId, 'expired', now);
     DoctrineEventBus.emit({
       kind: 'intent_expired',
       robotId: robot.id,
@@ -182,6 +193,7 @@ export function planAbilityDoctrineAction(
       phase: 'blocked',
       reason: `Finisher de ${intent.synergyName} en cooldown o sin OVR`,
     }, debug);
+    recordDoctrineOutcome(robot, intent.synergyId, 'blocked', now);
 
     // Bug 1 fix — evaluar si replanificar con otra ruta viable.
     const replanCandidate = ABILITY_SYNERGIES
@@ -190,7 +202,7 @@ export function planAbilityDoctrineAction(
         const setup = findAbility(abilityPool, synergy.requiredRecentAbilityIds, abilityContext, cooldowns);
         const fin   = findAbility(abilityPool, synergy.triggerAbilityIds, abilityContext, cooldowns);
         if (!setup || !fin) return null;
-        return { synergy, setup, score: scoreSynergy(synergy, abilityContext) };
+        return { synergy, setup, score: scoreSynergy(synergy, abilityContext, robot) };
       })
       .filter((c): c is { synergy: AbilitySynergyDefinition; setup: BaseAbility; score: number } =>
         Boolean(c) && c!.score >= 0.32,
@@ -240,7 +252,7 @@ export function planAbilityDoctrineAction(
       const setup    = findAbility(abilityPool, synergy.requiredRecentAbilityIds, abilityContext, cooldowns);
       const finisher = findAbility(abilityPool, synergy.triggerAbilityIds, abilityContext, cooldowns);
       if (!setup || !finisher) return null;
-      return { synergy, setup, score: scoreSynergy(synergy, abilityContext) };
+      return { synergy, setup, score: scoreSynergy(synergy, abilityContext, robot) };
     })
     .filter((c): c is { synergy: AbilitySynergyDefinition; setup: BaseAbility; score: number } =>
       Boolean(c),

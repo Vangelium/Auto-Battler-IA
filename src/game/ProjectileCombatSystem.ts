@@ -13,6 +13,12 @@ import {
   spawnProjectileTrailVisual,
 } from './OffensiveVisualFeedback';
 import { absorbWithNanoShieldTarjet } from './NanoShieldTarjetEngine';
+import {
+  applyHomingGuidance,
+  attachBeamLink,
+  resolveBeamTick,
+  resolveExplosionHits,
+} from './ProjectileBehaviorSystem';
 import { projectileIntersectsTarget } from './ProjectileAimTuning';
 
 interface ProjectileCombatContext {
@@ -133,6 +139,75 @@ function spawnDamageParticles(particles: Particle[], projectile: Projectile) {
       size: GlobalRNG.random() * 3 + 2,
     });
   }
+}
+
+function spawnExplosionFractureVisual(particles: Particle[], projectile: Projectile) {
+  const radius = Math.max(34, projectile.projectileBehavior?.explosionRadius ?? 58);
+  particles.push({
+    x: projectile.x,
+    y: projectile.y,
+    vx: 0,
+    vy: 0,
+    life: 0.82,
+    decay: 0.052,
+    color: projectile.color || '#f97316',
+    size: Math.max(12, radius * 0.18),
+    maxSize: radius * 1.15,
+    lineWidth: 1.8,
+    kind: 'hex',
+    sides: 3,
+    rotation: GlobalRNG.random() * Math.PI,
+  });
+
+  for (let i = 0; i < 9; i += 1) {
+    const angle = (i / 9) * Math.PI * 2 + GlobalRNG.random() * 0.22;
+    particles.push({
+      x: projectile.x,
+      y: projectile.y,
+      vx: Math.cos(angle) * (2.2 + GlobalRNG.random() * 3.4),
+      vy: Math.sin(angle) * (2.2 + GlobalRNG.random() * 3.4),
+      life: 0.72,
+      decay: 0.06,
+      color: i % 2 === 0 ? '#fed7aa' : (projectile.color || '#fb923c'),
+      size: 2.4 + GlobalRNG.random() * 2.2,
+      kind: 'shard',
+      rotation: angle,
+    });
+  }
+}
+
+function spawnBeamLinkVisual(particles: Particle[], owner: RobotState, target: RobotState, projectile: Projectile, damage: number) {
+  const intensity = Math.max(0.35, Math.min(1.45, damage / Math.max(1, target.health) * 5));
+  particles.push({
+    x: owner.x,
+    y: owner.y,
+    endX: target.x,
+    endY: target.y,
+    vx: 0,
+    vy: 0,
+    life: 0.58,
+    decay: 0.085,
+    color: projectile.color || '#a78bfa',
+    size: 2 + intensity,
+    lineWidth: 1.8 + intensity,
+    kind: 'beam',
+  });
+
+  particles.push({
+    x: target.x,
+    y: target.y,
+    vx: 0,
+    vy: 0,
+    life: 0.5,
+    decay: 0.07,
+    color: '#f0abfc',
+    size: Math.max(5, target.radius * 0.26),
+    maxSize: Math.max(18, target.radius * (0.95 + intensity)),
+    lineWidth: 1.4,
+    kind: 'hex',
+    sides: 3,
+    rotation: Math.atan2(target.y - owner.y, target.x - owner.x),
+  });
 }
 
 function getStressLevel(robot: RobotState): number {
@@ -460,8 +535,77 @@ export class ProjectileCombatSystem {
     projectiles.forEach(projectile => {
       if (!projectile.active) return;
 
+      const projectileOwner = activeUnits.find(unit => unit.id === projectile.ownerId);
+      if (projectile.beamTargetId && projectileOwner) {
+        const beamTick = resolveBeamTick(projectile, projectileOwner, activeUnits);
+        if (beamTick) {
+          let beamDamage = applyOrganDamageReduction(beamTick.target, beamTick.damage, particles, addFloatingText);
+          const beamNanoShieldResult = absorbWithNanoShieldTarjet(beamTick.target, beamDamage);
+          if (beamNanoShieldResult.absorbedDamage > 0) {
+            spawnShieldAbsorbVisual({
+              target: beamTick.target,
+              particles,
+              shieldKind: 'nano',
+              absorbedDamage: beamNanoShieldResult.absorbedDamage,
+              impactX: projectile.x,
+              impactY: projectile.y,
+            });
+            if (beamNanoShieldResult.broken) {
+              spawnShieldBreakVisual({
+                target: beamTick.target,
+                particles,
+                shieldKind: 'nano',
+                impactX: projectile.x,
+                impactY: projectile.y,
+              });
+            }
+          }
+          beamDamage = beamNanoShieldResult.remainingDamage;
+          if (beamDamage > 0) {
+            beamDamage = absorbWithPhaseBarrier(beamTick.target, beamDamage, projectile, particles, addFloatingText);
+          }
+          if (beamDamage > 0) {
+            beamDamage = absorbWithStasisShield(beamTick.target, beamDamage, projectile, particles, addFloatingText);
+          }
+          if (beamDamage > 0) {
+            beamTick.target.currentHealth = Math.max(0, beamTick.target.currentHealth - beamDamage);
+            beamTick.target.damageFlashTimer = Math.max(beamTick.target.damageFlashTimer || 0, 12);
+            BattleStatsRecorder.recordDamage(projectileOwner, beamTick.target, beamDamage);
+            brains.get(beamTick.target.classId)?.evaluateHit(beamTick.target.id, beamDamage, beamTick.target);
+            const beamOwnerBrain = brains.get(projectileOwner.classId);
+            beamOwnerBrain?.evaluateSuccess(projectileOwner.id, beamTick.target.currentHealth <= 0 ? 'kill' : 'damage', projectileOwner);
+            if (beamTick.target.currentHealth <= 0) {
+              BattleStatsRecorder.recordKill(projectileOwner);
+            }
+
+            const beamFeedback = getPlayerDamageFeedback({
+              targetTeam: beamTick.target.team,
+              damage: beamDamage,
+              targetHealth: beamTick.target.health,
+            });
+            if (beamFeedback.screenShake !== null) {
+              screenShake = Math.max(screenShake ?? 0, beamFeedback.screenShake);
+            }
+            if (beamFeedback.globalRedFlash !== null) {
+              globalRedFlash = Math.max(globalRedFlash ?? 0, beamFeedback.globalRedFlash);
+            }
+
+            spawnBeamLinkVisual(particles, projectileOwner, beamTick.target, projectile, beamDamage);
+            spawnProjectileImpactVisual({
+              projectile,
+              target: beamTick.target,
+              particles,
+              damage: beamDamage,
+              isCritical: beamFeedback.globalRedFlash !== null || beamDamage / Math.max(1, beamTick.target.health) > 0.28,
+            });
+          }
+        }
+        return;
+      }
+
       const previousX = projectile.x;
       const previousY = projectile.y;
+      applyHomingGuidance(projectile, projectileOwner, activeUnits);
       projectile.x += projectile.vx;
       projectile.y += projectile.vy;
 
@@ -494,7 +638,7 @@ export class ProjectileCombatSystem {
         }
       }
 
-      const owner = activeUnits.find(unit => unit.id === projectile.ownerId);
+      const owner = projectileOwner;
       if (projectile.active && owner) {
         for (const target of activeUnits) {
           if (target.id === projectile.ownerId) continue;
@@ -518,7 +662,9 @@ export class ProjectileCombatSystem {
           }
 
           hitRobot = true;
-          if ((projectile.pierces || 0) > 0) {
+          if (attachBeamLink(projectile, target)) {
+            spawnBeamLinkVisual(particles, owner, target, projectile, projectile.damage);
+          } else if ((projectile.pierces || 0) > 0) {
             projectile.pierces = Math.max(0, (projectile.pierces || 0) - 1);
             projectile.piercedIds = [...(projectile.piercedIds || []), target.id];
             projectile.damage *= 0.72;
@@ -610,6 +756,72 @@ export class ProjectileCombatSystem {
             damage: finalDamage,
             isCritical: damageFeedback.globalRedFlash !== null || finalDamage / Math.max(1, target.health) > 0.28,
           });
+
+          const explosionHits = resolveExplosionHits(projectile, owner, target, activeUnits);
+          if (explosionHits.length > 0) {
+            spawnExplosionFractureVisual(particles, projectile);
+            explosionHits.forEach(hit => {
+              let splashDamage = applyOrganDamageReduction(hit.target, hit.damage, particles, addFloatingText);
+              const splashNanoShieldResult = absorbWithNanoShieldTarjet(hit.target, splashDamage);
+              if (splashNanoShieldResult.absorbedDamage > 0) {
+                spawnShieldAbsorbVisual({
+                  target: hit.target,
+                  particles,
+                  shieldKind: 'nano',
+                  absorbedDamage: splashNanoShieldResult.absorbedDamage,
+                  impactX: projectile.x,
+                  impactY: projectile.y,
+                });
+                if (splashNanoShieldResult.broken) {
+                  spawnShieldBreakVisual({
+                    target: hit.target,
+                    particles,
+                    shieldKind: 'nano',
+                    impactX: projectile.x,
+                    impactY: projectile.y,
+                  });
+                }
+              }
+              splashDamage = splashNanoShieldResult.remainingDamage;
+              if (splashDamage <= 0) return;
+
+              splashDamage = absorbWithPhaseBarrier(hit.target, splashDamage, projectile, particles, addFloatingText);
+              if (splashDamage <= 0) return;
+
+              splashDamage = absorbWithStasisShield(hit.target, splashDamage, projectile, particles, addFloatingText);
+              if (splashDamage <= 0) return;
+
+              hit.target.currentHealth = Math.max(0, hit.target.currentHealth - splashDamage);
+              hit.target.damageFlashTimer = Math.max(hit.target.damageFlashTimer || 0, 14);
+              triggerSporeCloud(hit.target, activeUnits, particles, addFloatingText, onLog);
+              BattleStatsRecorder.recordDamage(owner, hit.target, splashDamage);
+              brains.get(hit.target.classId)?.evaluateHit(hit.target.id, splashDamage, hit.target);
+              ownerBrain?.evaluateSuccess(owner.id, hit.target.currentHealth <= 0 ? 'kill' : 'damage', owner);
+              if (hit.target.currentHealth <= 0) {
+                BattleStatsRecorder.recordKill(owner);
+              }
+
+              const splashFeedback = getPlayerDamageFeedback({
+                targetTeam: hit.target.team,
+                damage: splashDamage,
+                targetHealth: hit.target.health,
+              });
+              if (splashFeedback.screenShake !== null) {
+                screenShake = Math.max(screenShake ?? 0, splashFeedback.screenShake);
+              }
+              if (splashFeedback.globalRedFlash !== null) {
+                globalRedFlash = Math.max(globalRedFlash ?? 0, splashFeedback.globalRedFlash);
+              }
+
+              spawnProjectileImpactVisual({
+                projectile,
+                target: hit.target,
+                particles,
+                damage: splashDamage,
+                isCritical: splashFeedback.globalRedFlash !== null || splashDamage / Math.max(1, hit.target.health) > 0.28,
+              });
+            });
+          }
 
           if (target.currentHealth <= 0 && owner.comboState && !owner.comboState.isFinished) {
             const comboOwnerBrain = brains.get(owner.classId);

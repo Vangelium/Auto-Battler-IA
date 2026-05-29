@@ -132,6 +132,53 @@ export class AbilityEffectExecutor {
     };
   }
 
+  private static safeAngle(angle: number, fallback: number): number {
+    if (Number.isFinite(angle)) return angle;
+    if (Number.isFinite(fallback)) return fallback;
+    return 0;
+  }
+
+  private static clampToCanvas(canvas: HTMLCanvasElement, radius: number, x: number, y: number) {
+    return {
+      x: Math.max(radius, Math.min(canvas.width - radius, x)),
+      y: Math.max(radius, Math.min(canvas.height - radius, y)),
+    };
+  }
+
+  private static displacementDistance(fromX: number, fromY: number, toX: number, toY: number): number {
+    return Math.hypot(toX - fromX, toY - fromY);
+  }
+
+  private static resolveMobilityDestination(
+    caster: RobotState,
+    canvas: HTMLCanvasElement,
+    angle: number,
+    distance: number
+  ) {
+    const safeAngle = this.safeAngle(angle, caster.angle);
+    const minDisplacement = Math.max(8, caster.radius * 0.5);
+    const candidates = [
+      safeAngle,
+      safeAngle + Math.PI,
+      safeAngle + Math.PI / 2,
+      safeAngle - Math.PI / 2,
+    ];
+
+    for (const candidateAngle of candidates) {
+      const destination = this.clampToCanvas(
+        canvas,
+        caster.radius,
+        caster.x + Math.cos(candidateAngle) * distance,
+        caster.y + Math.sin(candidateAngle) * distance
+      );
+      if (this.displacementDistance(caster.x, caster.y, destination.x, destination.y) >= minDisplacement) {
+        return destination;
+      }
+    }
+
+    return { x: caster.x, y: caster.y };
+  }
+
   private static phaseBarrier({ caster, particles }: AbilityEffectContext) {
     const theme = getAbilityVisualTheme('phase_barrier');
 
@@ -457,6 +504,8 @@ export class AbilityEffectExecutor {
   private static kineticBurst({ caster, targetAngle, projectiles, particles }: AbilityEffectContext) {
     const theme = getAbilityVisualTheme('kinetic_burst');
     const speed = 25;
+    const muzzleX = caster.x + Math.cos(targetAngle) * (caster.radius + 6);
+    const muzzleY = caster.y + Math.sin(targetAngle) * (caster.radius + 6);
 
     projectiles.push({
       id: `kinetic_${Date.now()}_${GlobalRNG.random().toString(36).slice(2, 7)}`,
@@ -482,27 +531,37 @@ export class AbilityEffectExecutor {
     });
 
     CombatFeedback.glyph(particles, caster, 'RAFAGA CINETICA', theme.accent);
-    CombatFeedback.beam(
-      particles,
-      caster.x,
-      caster.y,
-      caster.x + Math.cos(targetAngle) * 115,
-      caster.y + Math.sin(targetAngle) * 115,
-      theme.color,
-      5,
-      0.055
-    );
+
+    particles.push({
+      x: muzzleX,
+      y: muzzleY,
+      vx: 0,
+      vy: 0,
+      life: 0.55,
+      decay: 0.08,
+      color: theme.accent,
+      size: caster.radius * 0.42,
+      maxSize: caster.radius * 1.35,
+      lineWidth: 1.8,
+      kind: 'hex',
+      sides: 3,
+      rotation: targetAngle,
+    });
 
     for (let i = 0; i < 10; i++) {
+      const spread = (GlobalRNG.random() - 0.5) * 0.65;
+      const shardAngle = targetAngle + Math.PI + spread;
       particles.push({
-        x: caster.x + (GlobalRNG.random() - 0.5) * 12,
-        y: caster.y + (GlobalRNG.random() - 0.5) * 12,
-        vx: Math.cos(targetAngle) * (GlobalRNG.random() * 3 + 1),
-        vy: Math.sin(targetAngle) * (GlobalRNG.random() * 3 + 1),
+        x: muzzleX + (GlobalRNG.random() - 0.5) * 8,
+        y: muzzleY + (GlobalRNG.random() - 0.5) * 8,
+        vx: Math.cos(shardAngle) * (GlobalRNG.random() * 2.8 + 1.2),
+        vy: Math.sin(shardAngle) * (GlobalRNG.random() * 2.8 + 1.2),
         life: 1,
         decay: 0.06,
         color: i % 2 === 0 ? theme.color : theme.accent,
         size: 3,
+        kind: 'shard',
+        rotation: shardAngle,
       });
     }
 
@@ -564,19 +623,21 @@ export class AbilityEffectExecutor {
     const fromX = caster.x;
     const fromY = caster.y;
     const distance = 120;
-    const nx = caster.x + Math.cos(targetAngle) * distance;
-    const ny = caster.y + Math.sin(targetAngle) * distance;
-    caster.x = Math.max(caster.radius, Math.min(canvas.width - caster.radius, nx));
-    caster.y = Math.max(caster.radius, Math.min(canvas.height - caster.radius, ny));
-    spawnMobilityBurstVisual({
-      unit: caster,
-      particles,
-      mobilityKind: 'temporal',
-      fromX,
-      fromY,
-      toX: caster.x,
-      toY: caster.y,
-    });
+    const destination = this.resolveMobilityDestination(caster, canvas, targetAngle, distance);
+    caster.x = destination.x;
+    caster.y = destination.y;
+
+    if (this.displacementDistance(fromX, fromY, caster.x, caster.y) > 0.001) {
+      spawnMobilityBurstVisual({
+        unit: caster,
+        particles,
+        mobilityKind: 'temporal',
+        fromX,
+        fromY,
+        toX: caster.x,
+        toY: caster.y,
+      });
+    }
 
     for (let i = 0; i < 5; i++) {
       particles.push({
@@ -737,23 +798,32 @@ export class AbilityEffectExecutor {
     const theme = getAbilityVisualTheme('quantum_leap');
     const fromX = caster.x;
     const fromY = caster.y;
-
-    if (target) {
+    const safeAngle = this.safeAngle(targetAngle, caster.angle);
+    let destination = target && target.currentHealth > 0 ? (() => {
       const offset = caster.radius + target.radius + 10;
-      const ax = Math.cos(targetAngle + Math.PI);
-      const ay = Math.sin(targetAngle + Math.PI);
-      caster.x = Math.max(caster.radius, Math.min(canvas.width - caster.radius, target.x + ax * offset));
-      caster.y = Math.max(caster.radius, Math.min(canvas.height - caster.radius, target.y + ay * offset));
+      const ax = Math.cos(safeAngle + Math.PI);
+      const ay = Math.sin(safeAngle + Math.PI);
+      return this.clampToCanvas(canvas, caster.radius, target.x + ax * offset, target.y + ay * offset);
+    })() : this.resolveMobilityDestination(caster, canvas, safeAngle, 120);
+
+    if (this.displacementDistance(fromX, fromY, destination.x, destination.y) < Math.max(8, caster.radius * 0.5)) {
+      destination = this.resolveMobilityDestination(caster, canvas, safeAngle, 120);
     }
-    spawnMobilityBurstVisual({
-      unit: caster,
-      particles,
-      mobilityKind: 'quantum',
-      fromX,
-      fromY,
-      toX: caster.x,
-      toY: caster.y,
-    });
+
+    caster.x = destination.x;
+    caster.y = destination.y;
+
+    if (this.displacementDistance(fromX, fromY, caster.x, caster.y) > 0.001) {
+      spawnMobilityBurstVisual({
+        unit: caster,
+        particles,
+        mobilityKind: 'quantum',
+        fromX,
+        fromY,
+        toX: caster.x,
+        toY: caster.y,
+      });
+    }
 
     (caster as any).applyRadialForce = true;
     (caster as any).radialForceRange = 120;

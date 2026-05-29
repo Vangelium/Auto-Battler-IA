@@ -73,6 +73,29 @@ describe('OffensiveVisualFeedback', () => {
     assert.notEqual(plasma.geometry, 'circle');
   });
 
+  it('gives homing and explosive projectile behaviors distinct silhouettes', () => {
+    const homing = getProjectileVisualProfile(makeProjectile({
+      projectileBehavior: { kind: 'homing', seekRange: 260, turnRate: 0.08 },
+    }));
+    const explosive = getProjectileVisualProfile(makeProjectile({
+      projectileBehavior: { kind: 'explosive', explosionRadius: 64, explosionDamageScale: 0.45 },
+    }));
+
+    assert.equal(homing.geometry, 'tri_spear');
+    assert.equal(explosive.geometry, 'tri_cluster');
+    assert.notEqual(homing.color, explosive.color);
+  });
+
+  it('gives sustained beam projectiles a readable prism silhouette', () => {
+    const beam = getProjectileVisualProfile(makeProjectile({
+      projectileBehavior: { kind: 'beam', beamDuration: 12, beamTickDamageScale: 0.1 },
+    }));
+
+    assert.equal(beam.geometry, 'tri_beam');
+    assert.ok(beam.length > beam.width);
+    assert.ok(beam.glow >= 18);
+  });
+
   it('spawns muzzle flash without readable debug labels', () => {
     const particles: Particle[] = [];
 

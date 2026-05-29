@@ -23,6 +23,10 @@ export interface WeaponReadoutTarjet {
   name: string;
   kind: string;
   description: string;
+  level: number;
+  nextUpgradeCost: number | null;
+  currentUpgradeEffects: string[];
+  nextUpgradeEffects: string[];
 }
 
 export interface WeaponReadout {
@@ -39,6 +43,82 @@ const PART_ID_ALIASES: Record<string, string> = {
   wpn_balanced: 'part_blaster',
   wpn_heavy: 'part_gauss',
 };
+
+export const MAX_WEAPON_TARJET_UPGRADE_LEVEL = 5;
+
+export function clampWeaponTarjetUpgradeLevel(level: number | undefined): number {
+  if (!Number.isFinite(level)) return 0;
+  return Math.max(0, Math.min(MAX_WEAPON_TARJET_UPGRADE_LEVEL, Math.floor(level ?? 0)));
+}
+
+export function getWeaponTarjetUpgradeCost(currentLevel: number): number {
+  const level = clampWeaponTarjetUpgradeLevel(currentLevel);
+  if (level >= MAX_WEAPON_TARJET_UPGRADE_LEVEL) return Infinity;
+  return 850 + level * 650 + level * level * 150;
+}
+
+export function getWeaponTarjetUpgradeEffectLabels(
+  tarjetId: WeaponTarjetId,
+  currentLevel: number,
+): { current: string[]; next: string[] } {
+  const tarjet = WEAPON_TARJETS[tarjetId];
+  const modifier = tarjet?.firePatternModifier;
+  const level = clampWeaponTarjetUpgradeLevel(currentLevel);
+  if (!modifier) {
+    return {
+      current: ['Sin mejora cuantica activa'],
+      next: level >= MAX_WEAPON_TARJET_UPGRADE_LEVEL ? ['Limite alcanzado'] : ['Estabilidad +1 nivel'],
+    };
+  }
+
+  const current: string[] = [];
+  const next: string[] = level >= MAX_WEAPON_TARJET_UPGRADE_LEVEL ? ['Limite alcanzado'] : ['+3.5% potencia del Tarjet'];
+
+  if (level > 0) {
+    current.push(`+${(level * 3.5).toFixed(1)}% potencia del Tarjet`);
+  } else {
+    current.push('Base sin mejora');
+  }
+
+  if (modifier.cadenceFrames !== undefined) {
+    const currentReduction = Math.floor((level + 1) / 2);
+    const nextReduction = Math.floor((level + 2) / 2);
+    if (currentReduction > 0) current.push(`Cadencia -${currentReduction}f`);
+    if (nextReduction > currentReduction && level < MAX_WEAPON_TARJET_UPGRADE_LEVEL) next.push('Cadencia -1f');
+  }
+
+  const behavior = modifier.projectileBehavior;
+  if (behavior?.seekRange !== undefined) {
+    if (level > 0) current.push(`Alcance +${level * 14}`);
+    if (level < MAX_WEAPON_TARJET_UPGRADE_LEVEL) next.push('Alcance +14');
+  }
+  if (behavior?.turnRate !== undefined) {
+    if (level > 0) current.push(`Giro +${(level * 0.008).toFixed(3)}`);
+    if (level < MAX_WEAPON_TARJET_UPGRADE_LEVEL) next.push('Giro +0.008');
+  }
+  if (behavior?.explosionRadius !== undefined) {
+    if (level > 0) current.push(`Radio +${level * 5}`);
+    if (level < MAX_WEAPON_TARJET_UPGRADE_LEVEL) next.push('Radio +5');
+  }
+  if (behavior?.explosionDamageScale !== undefined) {
+    if (level > 0) current.push(`Fragmentos +${(level * 1.4).toFixed(1)}%`);
+    if (level < MAX_WEAPON_TARJET_UPGRADE_LEVEL) next.push('Fragmentos +1.4%');
+  }
+  if (behavior?.beamDuration !== undefined) {
+    if (level > 0) current.push(`Duracion +${level}`);
+    if (level < MAX_WEAPON_TARJET_UPGRADE_LEVEL) next.push('Duracion +1');
+  }
+  if (behavior?.beamTickDamageScale !== undefined) {
+    if (level > 0) current.push(`Pulso +${(level * 0.8).toFixed(1)}%`);
+    if (level < MAX_WEAPON_TARJET_UPGRADE_LEVEL) next.push('Pulso +0.8%');
+  }
+  if (behavior?.beamRange !== undefined) {
+    if (level > 0) current.push(`Rango +${level * 14}`);
+    if (level < MAX_WEAPON_TARJET_UPGRADE_LEVEL) next.push('Rango +14');
+  }
+
+  return { current, next };
+}
 
 export const WEAPON_TARJETS: Record<string, WeaponTarjetDefinition> = {
   tarjet_kinetic_payload: {
@@ -117,6 +197,58 @@ export const WEAPON_TARJETS: Record<string, WeaponTarjetDefinition> = {
       projectileRadiusScale: 0.95,
     },
     tags: ['precision'],
+  },
+  tarjet_guidance_shard: {
+    id: 'tarjet_guidance_shard',
+    name: 'Esquirla Rastreadora',
+    kind: 'trajectory',
+    description: 'Corrige levemente la trayectoria hacia el enemigo cercano sin convertir el disparo en misil perfecto.',
+    firePatternModifier: {
+      damageMultiplier: 0.95,
+      spread: -0.006,
+      projectileBehavior: {
+        kind: 'homing',
+        seekRange: 290,
+        turnRate: 0.075,
+      },
+    },
+    tags: ['homing', 'tracking', 'trajectory'],
+  },
+  tarjet_fragmentation_core: {
+    id: 'tarjet_fragmentation_core',
+    name: 'Nucleo de Fragmentacion',
+    kind: 'payload',
+    description: 'El impacto libera fragmentos fractales que hieren enemigos cercanos al blanco principal.',
+    firePatternModifier: {
+      damageMultiplier: 0.9,
+      projectileRadiusScale: 1.12,
+      projectileBehavior: {
+        kind: 'explosive',
+        explosionRadius: 64,
+        explosionDamageScale: 0.42,
+      },
+    },
+    tags: ['explosive', 'splash', 'payload'],
+  },
+  tarjet_prism_link: {
+    id: 'tarjet_prism_link',
+    name: 'Lente de Enlace Prismático',
+    kind: 'payload',
+    description: 'Convierte el impacto en un rayo breve que permanece ligado al blanco y erosiona su armadura por pulsos.',
+    firePatternModifier: {
+      mode: 'single',
+      burstCount: 1,
+      lanes: 1,
+      damageMultiplier: 0.74,
+      projectileRadiusScale: 0.78,
+      projectileBehavior: {
+        kind: 'beam',
+        beamDuration: 8,
+        beamTickDamageScale: 0.1,
+        beamRange: 360,
+      },
+    },
+    tags: ['beam', 'link', 'payload'],
   },
   tarjet_edge_protocol: {
     id: 'tarjet_edge_protocol',
@@ -352,6 +484,78 @@ export function installWeaponTarjet(
   };
 }
 
+export function getWeaponTarjetUpgradeLevel(
+  config: Pick<RobotConfig, 'weaponTarjetUpgrades'>,
+  tarjetId: WeaponTarjetId,
+): number {
+  return clampWeaponTarjetUpgradeLevel(config.weaponTarjetUpgrades?.[tarjetId]);
+}
+
+export function upgradeWeaponTarjetLevel(
+  config: RobotConfig,
+  tarjetId: WeaponTarjetId,
+  availableDataShards: number,
+): { ok: boolean; cost: number; config: RobotConfig; reason?: 'not_installed' | 'max_level' | 'insufficient_data' } {
+  const installed = resolveWeaponTarjetIds(config);
+  if (!installed.includes(tarjetId)) {
+    return { ok: false, cost: 0, config, reason: 'not_installed' };
+  }
+
+  const currentLevel = getWeaponTarjetUpgradeLevel(config, tarjetId);
+  if (currentLevel >= MAX_WEAPON_TARJET_UPGRADE_LEVEL) {
+    return { ok: false, cost: 0, config, reason: 'max_level' };
+  }
+
+  const cost = getWeaponTarjetUpgradeCost(currentLevel);
+  if (availableDataShards < cost) {
+    return { ok: false, cost, config, reason: 'insufficient_data' };
+  }
+
+  return {
+    ok: true,
+    cost,
+    config: {
+      ...config,
+      weaponTarjetUpgrades: {
+        ...(config.weaponTarjetUpgrades ?? {}),
+        [tarjetId]: currentLevel + 1,
+      },
+    },
+  };
+}
+
+function mergeProjectileBehavior(
+  current: FirePatternConfig['projectileBehavior'],
+  incoming: FirePatternConfig['projectileBehavior'],
+): FirePatternConfig['projectileBehavior'] {
+  if (!incoming) return current ? { ...current } : undefined;
+  if (!current) return { ...incoming };
+
+  if (incoming.kind === 'beam' || current.kind === 'beam') {
+    return {
+      ...current,
+      ...incoming,
+      kind: 'beam',
+      beamDuration: Math.max(current.beamDuration ?? 0, incoming.beamDuration ?? 0) || undefined,
+      beamTickDamageScale: Math.max(current.beamTickDamageScale ?? 0, incoming.beamTickDamageScale ?? 0) || undefined,
+      beamRange: Math.max(current.beamRange ?? 0, incoming.beamRange ?? 0) || undefined,
+    };
+  }
+
+  const hasHoming = current.kind === 'homing' || current.kind === 'homing_explosive' || incoming.kind === 'homing' || incoming.kind === 'homing_explosive';
+  const hasExplosion = current.kind === 'explosive' || current.kind === 'homing_explosive' || incoming.kind === 'explosive' || incoming.kind === 'homing_explosive';
+
+  return {
+    ...current,
+    ...incoming,
+    kind: hasHoming && hasExplosion ? 'homing_explosive' : hasHoming ? 'homing' : hasExplosion ? 'explosive' : incoming.kind,
+    seekRange: Math.max(current.seekRange ?? 0, incoming.seekRange ?? 0) || undefined,
+    turnRate: Math.max(current.turnRate ?? 0, incoming.turnRate ?? 0) || undefined,
+    explosionRadius: Math.max(current.explosionRadius ?? 0, incoming.explosionRadius ?? 0) || undefined,
+    explosionDamageScale: Math.max(current.explosionDamageScale ?? 0, incoming.explosionDamageScale ?? 0) || undefined,
+  };
+}
+
 function applyModifier(pattern: FirePatternConfig, modifier: WeaponTarjetModifier): FirePatternConfig {
   const next: FirePatternConfig = { ...pattern };
 
@@ -371,6 +575,49 @@ function applyModifier(pattern: FirePatternConfig, modifier: WeaponTarjetModifie
   if (modifier.damageMultiplier !== undefined) {
     next.damageMultiplier = (next.damageMultiplier ?? 1) * modifier.damageMultiplier;
   }
+  if (modifier.projectileBehavior) {
+    next.projectileBehavior = mergeProjectileBehavior(next.projectileBehavior, modifier.projectileBehavior);
+  }
+
+  return next;
+}
+
+function scaleModifierForUpgrade(modifier: WeaponTarjetModifier, level: number): WeaponTarjetModifier {
+  const upgradeLevel = clampWeaponTarjetUpgradeLevel(level);
+  if (upgradeLevel <= 0) return modifier;
+
+  const next: WeaponTarjetModifier = {
+    ...modifier,
+    projectileBehavior: modifier.projectileBehavior ? { ...modifier.projectileBehavior } : undefined,
+  };
+
+  next.damageMultiplier = (next.damageMultiplier ?? 1) * (1 + upgradeLevel * 0.035);
+
+  if (next.cadenceFrames !== undefined) {
+    next.cadenceFrames = Math.max(1, next.cadenceFrames - Math.floor((upgradeLevel + 1) / 2));
+  }
+
+  if (next.projectileBehavior?.seekRange !== undefined) {
+    next.projectileBehavior.seekRange += upgradeLevel * 14;
+  }
+  if (next.projectileBehavior?.turnRate !== undefined) {
+    next.projectileBehavior.turnRate += upgradeLevel * 0.008;
+  }
+  if (next.projectileBehavior?.explosionRadius !== undefined) {
+    next.projectileBehavior.explosionRadius += upgradeLevel * 5;
+  }
+  if (next.projectileBehavior?.explosionDamageScale !== undefined) {
+    next.projectileBehavior.explosionDamageScale += upgradeLevel * 0.014;
+  }
+  if (next.projectileBehavior?.beamDuration !== undefined) {
+    next.projectileBehavior.beamDuration += upgradeLevel;
+  }
+  if (next.projectileBehavior?.beamTickDamageScale !== undefined) {
+    next.projectileBehavior.beamTickDamageScale += upgradeLevel * 0.008;
+  }
+  if (next.projectileBehavior?.beamRange !== undefined) {
+    next.projectileBehavior.beamRange += upgradeLevel * 14;
+  }
 
   return next;
 }
@@ -378,23 +625,24 @@ function applyModifier(pattern: FirePatternConfig, modifier: WeaponTarjetModifie
 export function composeFirePatternWithTarjets(
   basePattern: FirePatternConfig,
   tarjetIds: WeaponTarjetId[],
+  tarjetUpgrades: Record<WeaponTarjetId, number> = {},
 ): FirePatternConfig {
   return tarjetIds.reduce<FirePatternConfig>((pattern, tarjetId) => {
     const tarjet = getWeaponTarjet(tarjetId);
     if (!tarjet?.firePatternModifier) return pattern;
-    return applyModifier(pattern, tarjet.firePatternModifier);
+    return applyModifier(pattern, scaleModifierForUpgrade(tarjet.firePatternModifier, tarjetUpgrades[tarjetId]));
   }, { ...basePattern, damageMultiplier: basePattern.damageMultiplier ?? 1 });
 }
 
-export function resolveWeaponFirePattern(config: Pick<RobotConfig, 'parts' | 'weaponFrame' | 'weaponTarjets'>): FirePatternConfig | undefined {
+export function resolveWeaponFirePattern(config: Pick<RobotConfig, 'parts' | 'weaponFrame' | 'weaponTarjets' | 'weaponTarjetUpgrades'>): FirePatternConfig | undefined {
   const frame = resolveWeaponFrame(config);
   if (!frame) return undefined;
 
   const tarjetIds = resolveWeaponTarjetIds(config, frame);
-  return composeFirePatternWithTarjets(frame.basePattern, tarjetIds);
+  return composeFirePatternWithTarjets(frame.basePattern, tarjetIds, config.weaponTarjetUpgrades);
 }
 
-export function getWeaponReadout(config: Pick<RobotConfig, 'parts' | 'weaponFrame' | 'weaponTarjets'>): WeaponReadout | null {
+export function getWeaponReadout(config: Pick<RobotConfig, 'parts' | 'weaponFrame' | 'weaponTarjets' | 'weaponTarjetUpgrades'>): WeaponReadout | null {
   const frame = resolveWeaponFrame(config);
   if (!frame) return null;
 
@@ -402,12 +650,20 @@ export function getWeaponReadout(config: Pick<RobotConfig, 'parts' | 'weaponFram
   const tarjets = tarjetIds
     .map(id => getWeaponTarjet(id))
     .filter((tarjet): tarjet is WeaponTarjetDefinition => Boolean(tarjet))
-    .map(tarjet => ({
-      id: tarjet.id,
-      name: tarjet.name,
-      kind: tarjet.kind,
-      description: tarjet.description,
-    }));
+    .map(tarjet => {
+      const level = getWeaponTarjetUpgradeLevel(config, tarjet.id);
+      const effectLabels = getWeaponTarjetUpgradeEffectLabels(tarjet.id, level);
+      return {
+        id: tarjet.id,
+        name: tarjet.name,
+        kind: tarjet.kind,
+        description: tarjet.description,
+        level,
+        nextUpgradeCost: level >= MAX_WEAPON_TARJET_UPGRADE_LEVEL ? null : getWeaponTarjetUpgradeCost(level),
+        currentUpgradeEffects: effectLabels.current,
+        nextUpgradeEffects: effectLabels.next,
+      };
+    });
 
   return {
     frameId: frame.id,

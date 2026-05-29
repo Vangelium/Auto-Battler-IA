@@ -10,6 +10,9 @@ import {
   resolveWeaponFirePattern,
   resolveWeaponTarjetIds,
   installWeaponTarjet,
+  getWeaponTarjetUpgradeCost,
+  getWeaponTarjetUpgradeEffectLabels,
+  upgradeWeaponTarjetLevel,
 } from './WeaponTarjetEngine';
 import { buildFirePatternShots } from './FirePatternEngine';
 
@@ -148,5 +151,111 @@ describe('WeaponTarjetEngine', () => {
 
     const next2 = installWeaponTarjet(config, 0, 'tarjet_kinetic_payload');
     assert.deepEqual(next2.weaponTarjets, ['tarjet_kinetic_payload', 'tarjet_stream_driver']);
+  });
+
+  it('composes projectile behavior from trajectory tarjets', () => {
+    const guided = resolveWeaponFirePattern({
+      parts: { weapon: 'part_blaster' },
+      weaponFrame: {
+        frameId: 'frame_blaster_rapid',
+        tarjetSlots: 2,
+        installedTarjets: ['tarjet_guidance_shard', 'tarjet_kinetic_payload'],
+      },
+      weaponTarjets: ['tarjet_guidance_shard', 'tarjet_kinetic_payload'],
+    });
+
+    const explosive = resolveWeaponFirePattern({
+      parts: { weapon: 'part_plasma' },
+      weaponFrame: {
+        frameId: 'frame_plasma_cannon',
+        tarjetSlots: 2,
+        installedTarjets: ['tarjet_fragmentation_core', 'tarjet_kinetic_payload'],
+      },
+      weaponTarjets: ['tarjet_fragmentation_core', 'tarjet_kinetic_payload'],
+    });
+
+    assert.equal(guided?.projectileBehavior?.kind, 'homing');
+    assert.equal(explosive?.projectileBehavior?.kind, 'explosive');
+  });
+
+  it('merges homing and fragmentation when both tarjets are installed', () => {
+    const pattern = resolveWeaponFirePattern({
+      parts: { weapon: 'part_kinetic_cannon' },
+      weaponFrame: {
+        frameId: 'frame_kinetic_absolute',
+        tarjetSlots: 3,
+        installedTarjets: ['tarjet_guidance_shard', 'tarjet_fragmentation_core', 'tarjet_parallel_dual'],
+      },
+      weaponTarjets: ['tarjet_guidance_shard', 'tarjet_fragmentation_core', 'tarjet_parallel_dual'],
+    });
+
+    assert.equal(pattern?.projectileBehavior?.kind, 'homing_explosive');
+    assert.equal(typeof pattern?.projectileBehavior?.seekRange, 'number');
+    assert.equal(typeof pattern?.projectileBehavior?.explosionRadius, 'number');
+  });
+
+  it('composes a sustained beam behavior from prism link tarjets', () => {
+    const pattern = resolveWeaponFirePattern({
+      parts: { weapon: 'part_plasma' },
+      weaponFrame: {
+        frameId: 'frame_plasma_cannon',
+        tarjetSlots: 2,
+        installedTarjets: ['tarjet_prism_link', 'tarjet_kinetic_payload'],
+      },
+      weaponTarjets: ['tarjet_prism_link', 'tarjet_kinetic_payload'],
+    });
+
+    assert.equal(pattern?.projectileBehavior?.kind, 'beam');
+    assert.equal(typeof pattern?.projectileBehavior?.beamDuration, 'number');
+    assert.equal(typeof pattern?.projectileBehavior?.beamTickDamageScale, 'number');
+  });
+
+  it('upgrades an installed tarjet with data shards and stores the level on the config', () => {
+    const config = makeConfig({
+      weaponTarjets: ['tarjet_stream_driver', 'tarjet_kinetic_payload'],
+    });
+    const cost = getWeaponTarjetUpgradeCost(0);
+
+    const result = upgradeWeaponTarjetLevel(config, 'tarjet_stream_driver', cost);
+
+    assert.equal(result.ok, true);
+    assert.equal(result.cost, cost);
+    assert.equal(result.config.weaponTarjetUpgrades?.tarjet_stream_driver, 1);
+  });
+
+  it('uses tarjet upgrade levels to tune the resolved fire pattern softly', () => {
+    const base = resolveWeaponFirePattern(makeConfig({
+      weaponTarjets: ['tarjet_guidance_shard', 'tarjet_kinetic_payload'],
+    }));
+    const upgraded = resolveWeaponFirePattern(makeConfig({
+      weaponTarjets: ['tarjet_guidance_shard', 'tarjet_kinetic_payload'],
+      weaponTarjetUpgrades: { tarjet_guidance_shard: 3 },
+    }));
+
+    assert.ok(base?.projectileBehavior?.turnRate);
+    assert.ok(upgraded?.projectileBehavior?.turnRate);
+    assert.ok(upgraded.projectileBehavior.turnRate > base.projectileBehavior.turnRate);
+    assert.ok((upgraded.damageMultiplier ?? 1) > (base.damageMultiplier ?? 1));
+  });
+
+  it('describes current and next tarjet upgrade effects for the Vivero', () => {
+    const labels = getWeaponTarjetUpgradeEffectLabels('tarjet_prism_link', 2);
+
+    assert.ok(labels.current.some(label => label.includes('+7.0% potencia')));
+    assert.ok(labels.current.some(label => label.includes('Duracion +2')));
+    assert.ok(labels.next.some(label => label.includes('+3.5% potencia')));
+    assert.ok(labels.next.some(label => label.includes('Rango +14')));
+  });
+
+  it('includes upgrade effect labels in the weapon readout', () => {
+    const readout = getWeaponReadout(makeConfig({
+      weaponTarjets: ['tarjet_guidance_shard', 'tarjet_kinetic_payload'],
+      weaponTarjetUpgrades: { tarjet_guidance_shard: 1 },
+    }));
+
+    const guided = readout?.tarjets.find(tarjet => tarjet.id === 'tarjet_guidance_shard');
+    assert.ok(guided);
+    assert.ok(guided.currentUpgradeEffects.some(label => label.includes('Alcance +14')));
+    assert.ok(guided.nextUpgradeEffects.some(label => label.includes('Giro +0.008')));
   });
 });
