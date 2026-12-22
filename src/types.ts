@@ -1,7 +1,7 @@
 // Types maintained for now to avoid breaking changes, 
 // but starting to formalize the split.
 
-export type GameState = 'setup' | 'playing' | 'gameover' | 'workshop' | 'tutorial';
+export type GameState = 'setup' | 'playing' | 'gameover' | 'workshop' | 'tutorial' | 'vivero';
 
 // --- NEW STRUCTURE ---
 
