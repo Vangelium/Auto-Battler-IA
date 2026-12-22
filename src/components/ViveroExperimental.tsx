@@ -120,26 +120,38 @@ export default function ViveroExperimental({ onExit }: { onExit: () => void }) {
           <div className="grid grid-cols-2 gap-2 sm:grid-cols-3">
             <label className="text-[10px] text-slate-400">
               <span className="mb-1 flex items-center gap-1"><Crosshair size={12}/> Arma</span>
-              <select value={creature.weaponType || 'blaster'} onChange={(event) => updateEquipment({ weaponType: event.target.value as RobotConfig['weaponType'] }, event.target.value)} className="w-full rounded-lg border border-white/10 bg-slate-900 px-2 py-2 text-xs text-white">
-                <option value="blaster">Bláster</option>
-                <option value="plasma">Plasma</option>
-                <option value="gauss">Gauss</option>
+              <select value={creature.weaponType || 'blaster'} onChange={(event) => {
+                const weapon = event.target.value as NonNullable<RobotConfig['weaponType']>;
+                const stats = weapon === 'gauss' ? { damage: 28, cooldown: 88 } : weapon === 'plasma' ? { damage: 18, cooldown: 58 } : { damage: 12, cooldown: 45 };
+                updateEquipment({ weaponType: weapon, ...stats }, weapon + ' · ' + stats.damage + ' daño');
+              }} className="w-full rounded-lg border border-white/10 bg-slate-900 px-2 py-2 text-xs text-white">
+                <option value="blaster">Bláster · rápido</option>
+                <option value="plasma">Plasma · medio</option>
+                <option value="gauss">Gauss · pesado</option>
               </select>
             </label>
             <label className="text-[10px] text-slate-400">
               <span className="mb-1 flex items-center gap-1"><Shield size={12}/> Chasis</span>
-              <select value={creature.chassisType || 'standard'} onChange={(event) => updateEquipment({ chassisType: event.target.value as RobotConfig['chassisType'] }, event.target.value)} className="w-full rounded-lg border border-white/10 bg-slate-900 px-2 py-2 text-xs text-white">
-                <option value="light">Ligero</option>
-                <option value="standard">Estándar</option>
-                <option value="heavy">Pesado</option>
+              <select value={creature.chassisType || 'standard'} onChange={(event) => {
+                const chassis = event.target.value as NonNullable<RobotConfig['chassisType']>;
+                const stats = chassis === 'heavy' ? { health: 200, radius: 9 } : chassis === 'light' ? { health: 80, radius: 6 } : { health: 120, radius: 7 };
+                updateEquipment({ chassisType: chassis, ...stats }, chassis + ' · ' + stats.health + ' HP');
+              }} className="w-full rounded-lg border border-white/10 bg-slate-900 px-2 py-2 text-xs text-white">
+                <option value="light">Ligero · 80 HP</option>
+                <option value="standard">Estándar · 120 HP</option>
+                <option value="heavy">Pesado · 200 HP</option>
               </select>
             </label>
             <label className="col-span-2 text-[10px] text-slate-400 sm:col-span-1">
               <span className="mb-1 flex items-center gap-1"><Zap size={12}/> Locomoción</span>
-              <select value={creature.locomotionType || 'bipedal'} onChange={(event) => updateEquipment({ locomotionType: event.target.value as RobotConfig['locomotionType'] }, event.target.value)} className="w-full rounded-lg border border-white/10 bg-slate-900 px-2 py-2 text-xs text-white">
-                <option value="tracks">Orugas</option>
-                <option value="bipedal">Bípedo</option>
-                <option value="thrusters">Propulsores</option>
+              <select value={creature.locomotionType || 'bipedal'} onChange={(event) => {
+                const locomotion = event.target.value as NonNullable<RobotConfig['locomotionType']>;
+                const speed = locomotion === 'thrusters' ? 0.84 : locomotion === 'tracks' ? 0.36 : 0.6;
+                updateEquipment({ locomotionType: locomotion, speed }, locomotion + ' · velocidad ' + speed);
+              }} className="w-full rounded-lg border border-white/10 bg-slate-900 px-2 py-2 text-xs text-white">
+                <option value="tracks">Orugas · 0.36</option>
+                <option value="bipedal">Bípedo · 0.60</option>
+                <option value="thrusters">Propulsores · 0.84</option>
               </select>
             </label>
           </div>
