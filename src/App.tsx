@@ -19,7 +19,7 @@ import ViveroExperimental from './components/ViveroExperimental';
 let nextLogId = 0;
 
 export default function App() {
-  const [gameState, setGameState] = useState<GameState>('playing');
+  const [gameState, setGameState] = useState<GameState>(() => new URLSearchParams(window.location.search).get('vivero') === '1' ? 'vivero' : 'playing');
   const [activeUnitsConfig, setActiveUnitsConfig] = useState<RobotConfig[]>(ROBOT_CONFIGS);
   
   const searchParams = new URLSearchParams(window.location.search);
@@ -390,7 +390,7 @@ export default function App() {
   );
 
   if (gameState === 'vivero') {
-    return <ViveroExperimental onExit={() => setGameState('setup')} />;
+    return <ViveroExperimental onExit={() => { window.history.replaceState({}, '', window.location.pathname); setGameState('setup'); }} />;
   }
 
   if (gameState === 'setup') {
