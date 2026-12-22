@@ -102,6 +102,11 @@ export default function Dashboard({
         />
       </div>
 
+      {/* Direct access to the real-combat experimental room */}
+      <a href="?vivero=1" className="absolute left-6 bottom-6 z-30 rounded-xl border border-cyan-400/30 bg-slate-950/90 px-3 py-2 text-[10px] font-black uppercase tracking-wider text-cyan-300 shadow-xl backdrop-blur-xl hover:bg-cyan-950/80">
+        Vivero experimental
+      </a>
+
       {/* NAVIGATION SIDEBAR (LEFT) */}
       <div className="absolute left-6 top-6 bottom-6 z-20 w-16 flex flex-col gap-4">
         <div className="flex flex-col gap-2">

@@ -81,9 +81,11 @@ interface ArenaProps {
   isSlowMotion?: boolean;
   onWaveStateChange?: (state: 'downtime' | 'active', wave?: number) => void;
   triggerNextWave?: number;
+  manualEnemyRequests?: EnemyInstance[];
+  disableWaveAutostart?: boolean;
 }
 
-const Arena = React.memo(function Arena({ activeUnitsConfig, onLog, onStatsUpdate, onReward, onWaveChange, onGameOver, roomId, isMultiplayer, selectedRobotId, onSelectRobot, isSlowMotion, onWaveStateChange, triggerNextWave }: ArenaProps) {
+const Arena = React.memo(function Arena({ activeUnitsConfig, onLog, onStatsUpdate, onReward, onWaveChange, onGameOver, roomId, isMultiplayer, selectedRobotId, onSelectRobot, isSlowMotion, onWaveStateChange, triggerNextWave, manualEnemyRequests, disableWaveAutostart }: ArenaProps) {
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const requestRef = useRef<number>();
   const lastUpdateRef = useRef<number>(0);
@@ -105,6 +107,7 @@ const Arena = React.memo(function Arena({ activeUnitsConfig, onLog, onStatsUpdat
   const mapRadiusRef = useRef<number>(0);
   const birthQueueRef = useRef<RobotState[]>([]);
   const removalQueueRef = useRef<string[]>([]);
+  const processedManualEnemiesRef = useRef<Set<string>>(new Set());
   const [wave, setWave] = useState(1);
   const [biome, setBiome] = useState(getBiomeForWave(1));
   const [showIAOverlay, setShowIAOverlay] = useState(false);
@@ -266,9 +269,18 @@ const Arena = React.memo(function Arena({ activeUnitsConfig, onLog, onStatsUpdat
   }, []); // Sin dependencias para que solo se ejecute una vez
 
   useEffect(() => {
-    // Start first wave
-    waveManagerRef.current.startWave(1);
-  }, []);
+    if (!disableWaveAutostart) waveManagerRef.current.startWave(1);
+  }, [disableWaveAutostart]);
+
+  // Experimental Vivero: inject one real enemy into the same combat state used by the game.
+  useEffect(() => {
+    if (!manualEnemyRequests?.length) return;
+    for (const enemy of manualEnemyRequests) {
+      if (processedManualEnemiesRef.current.has(enemy.id)) continue;
+      processedManualEnemiesRef.current.add(enemy.id);
+      waveManagerRef.current.onEnemySpawn(enemy);
+    }
+  }, [manualEnemyRequests]);
   const [selectedUnitForMemory, setSelectedUnitForMemory] = useState<string | null>(null);
   const startTimeRef = useRef<number>(Date.now());
 
