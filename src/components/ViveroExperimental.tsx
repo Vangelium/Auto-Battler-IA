@@ -28,7 +28,7 @@ export default function ViveroExperimental({ onExit }: { onExit: () => void }) {
   const [creature, setCreature] = useState<RobotConfig>(loadCreature);
   const [enemies, setEnemies] = useState<EnemyInstance[]>([]);
   const [stats, setStats] = useState<RobotState[]>([]);
-  const [logs, setLogs] = useState<string[]>(['Instancia AX-01 recuperada.', 'Motor de combate real conectado.', 'Esperando estímulos.']);
+  const [logs, setLogs] = useState<string[]>(['Identidad AX-01 recuperada.', 'Motor de combate real conectado.', 'Esperando estímulos.']);
   const [enemySequence, setEnemySequence] = useState(0);
 
   useEffect(() => {
@@ -104,7 +104,7 @@ export default function ViveroExperimental({ onExit }: { onExit: () => void }) {
             <Activity size={14} /> Vivero experimental
           </div>
           <div className="mt-1 text-lg font-black tracking-tight">AX-01 / MANTIS</div>
-          <div className="mt-1 text-[10px] font-mono text-slate-400">ENTIDAD PERSISTENTE · MOTOR REAL</div>
+          <div className="mt-1 text-[10px] font-mono text-slate-400">ID + EQUIPO PERSISTENTES · MOTOR REAL</div>
         </div>
         <button onClick={onExit} className="pointer-events-auto flex items-center gap-2 rounded-xl border border-white/10 bg-slate-950/90 px-3 py-2 text-xs font-bold text-slate-300 backdrop-blur-xl hover:text-white">
           <ArrowLeft size={15} /> Salir
@@ -163,7 +163,7 @@ export default function ViveroExperimental({ onExit }: { onExit: () => void }) {
           <div className="mt-3 max-h-20 space-y-1 overflow-hidden">
             {logs.slice(-4).map((entry, index) => <div key={index} className="truncate font-mono text-[9px] text-slate-400">{entry}</div>)}
           </div>
-          <div className="mt-2 text-[9px] leading-relaxed text-slate-500">La criatura conserva su ID y su clase neuronal. Los cambios de equipo se sincronizan mediante configVersion en la instancia activa.</div>
+          <div className="mt-2 text-[9px] leading-relaxed text-slate-500">ID, configuración y memoria del cerebro se guardan localmente. HP, posición y estado de combate duran durante la sesión; el equipo se sincroniza en la instancia activa mediante configVersion.</div>
         </aside>
       </div>
     </div>
